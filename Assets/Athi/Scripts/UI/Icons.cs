@@ -1,0 +1,189 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace Athi
+{
+    /// <summary>Icons drawn from signed-distance shapes at runtime (no image assets, no text).</summary>
+    public static class Icons
+    {
+        static readonly Dictionary<string, Sprite> Cache = new();
+
+        public static Sprite Dot => Get("dot", 64, p => Circle(p, Vector2.zero, 0.8f));
+        public static Sprite Ring => Get("ring", 64, p => Mathf.Abs(Circle(p, Vector2.zero, 0.75f)) - 0.12f);
+        public static Sprite Play => Get("play", 128, p => Triangle(p, new Vector2(-0.45f, -0.6f), new Vector2(-0.45f, 0.6f), new Vector2(0.62f, 0f)));
+        public static Sprite Close => Get("close", 128, p => Mathf.Min(
+            Segment(p, new Vector2(-0.55f, -0.55f), new Vector2(0.55f, 0.55f)) - 0.13f,
+            Segment(p, new Vector2(-0.55f, 0.55f), new Vector2(0.55f, -0.55f)) - 0.13f));
+        public static Sprite Copy => Get("copy", 128, p => Mathf.Min(
+            Mathf.Abs(Box(p, new Vector2(-0.15f, 0.15f), new Vector2(0.42f, 0.42f), 0.08f)) - 0.07f,
+            Mathf.Abs(Box(p, new Vector2(0.18f, -0.18f), new Vector2(0.42f, 0.42f), 0.08f)) - 0.07f));
+        public static Sprite Swap => Get("swap", 128, p =>
+        {
+            float a = Mathf.Min(Segment(p, new Vector2(-0.6f, 0.3f), new Vector2(0.5f, 0.3f)) - 0.08f,
+                Triangle(p, new Vector2(0.35f, 0.55f), new Vector2(0.35f, 0.05f), new Vector2(0.7f, 0.3f)));
+            float b = Mathf.Min(Segment(p, new Vector2(0.6f, -0.3f), new Vector2(-0.5f, -0.3f)) - 0.08f,
+                Triangle(p, new Vector2(-0.35f, -0.05f), new Vector2(-0.35f, -0.55f), new Vector2(-0.7f, -0.3f)));
+            return Mathf.Min(a, b);
+        });
+
+        /// <summary>Person silhouette (the human).</summary>
+        public static Sprite Human => Get("human", 128, p => Mathf.Min(
+            Circle(p, new Vector2(0, 0.45f), 0.27f),
+            Box(p, new Vector2(0, -0.42f), new Vector2(0.48f, 0.4f), 0.32f)));
+
+        /// <summary>Microchip (the AI).</summary>
+        public static Sprite Chip => Get("chip", 128, p =>
+        {
+            float body = Mathf.Abs(Box(p, Vector2.zero, new Vector2(0.5f, 0.5f), 0.1f)) - 0.07f;
+            float core = Box(p, Vector2.zero, new Vector2(0.2f, 0.2f), 0.04f);
+            float pins = 9f;
+            for (int i = -1; i <= 1; i++)
+            {
+                float o = i * 0.28f;
+                pins = Mathf.Min(pins, Segment(p, new Vector2(o, 0.62f), new Vector2(o, 0.85f)) - 0.06f);
+                pins = Mathf.Min(pins, Segment(p, new Vector2(o, -0.62f), new Vector2(o, -0.85f)) - 0.06f);
+                pins = Mathf.Min(pins, Segment(p, new Vector2(0.62f, o), new Vector2(0.85f, o)) - 0.06f);
+                pins = Mathf.Min(pins, Segment(p, new Vector2(-0.62f, o), new Vector2(-0.85f, o)) - 0.06f);
+            }
+            return Mathf.Min(body, Mathf.Min(core, pins));
+        });
+
+        /// <summary>Open hand (push).</summary>
+        public static Sprite Hand => Get("hand", 128, p =>
+        {
+            float palm = Box(p, new Vector2(0, -0.3f), new Vector2(0.4f, 0.36f), 0.18f);
+            float f = 9f;
+            for (int i = 0; i < 4; i++)
+            {
+                float x = -0.3f + i * 0.2f;
+                float top = 0.55f + (i == 1 || i == 2 ? 0.15f : 0f);
+                f = Mathf.Min(f, Segment(p, new Vector2(x, -0.1f), new Vector2(x, top)) - 0.085f);
+            }
+            float thumb = Segment(p, new Vector2(-0.35f, -0.35f), new Vector2(-0.7f, 0.05f)) - 0.09f;
+            return Mathf.Min(palm, Mathf.Min(f, thumb));
+        });
+
+        /// <summary>Grab: a ledge line with two hands hooked over it, and an up arrow.</summary>
+        public static Sprite Grab => Get("grab", 128, p =>
+        {
+            float ledge = Segment(p, new Vector2(-0.8f, -0.35f), new Vector2(0.8f, -0.35f)) - 0.07f;
+            float hookL = Mathf.Abs(Circle(p, new Vector2(-0.38f, -0.35f), 0.2f)) - 0.07f;
+            hookL = Mathf.Max(hookL, -(p.y + 0.35f)); // top half of the ring = fingers curled over
+            float hookR = Mathf.Abs(Circle(p, new Vector2(0.38f, -0.35f), 0.2f)) - 0.07f;
+            hookR = Mathf.Max(hookR, -(p.y + 0.35f));
+            float arrow = Mathf.Min(Segment(p, new Vector2(0, 0.0f), new Vector2(0, 0.75f)) - 0.07f,
+                Triangle(p, new Vector2(-0.25f, 0.5f), new Vector2(0.25f, 0.5f), new Vector2(0f, 0.85f)));
+            return Mathf.Min(Mathf.Min(ledge, arrow), Mathf.Min(hookL, hookR));
+        });
+
+        /// <summary>Four corner brackets (hack cursor / target).</summary>
+        public static Sprite Brackets => Get("brackets", 64, BracketsSdf);
+
+        static float BracketsSdf(Vector2 p)
+        {
+            Vector2 q = new(Mathf.Abs(p.x), Mathf.Abs(p.y));
+            float a = Segment(q, new Vector2(0.85f, 0.85f), new Vector2(0.4f, 0.85f));
+            float b = Segment(q, new Vector2(0.85f, 0.85f), new Vector2(0.85f, 0.4f));
+            float dot = Circle(p, Vector2.zero, 0.12f);
+            return Mathf.Min(Mathf.Min(a, b) - 0.08f, dot);
+        }
+
+        public static Sprite RoundRect => Get("roundrect", 64, p => Box(p, Vector2.zero, new Vector2(0.98f, 0.98f), 0.45f), border: true);
+
+        /// <summary>Raw texture of the hack cursor (for Cursor.SetCursor).</summary>
+        public static Texture2D CursorTexture(Color color)
+        {
+            const int n = 32;
+            var t = new Texture2D(n, n, TextureFormat.RGBA32, false) { name = "HackCursor", filterMode = FilterMode.Bilinear };
+            var px = new Color32[n * n];
+            for (int y = 0; y < n; y++)
+                for (int x = 0; x < n; x++)
+                {
+                    var p = new Vector2((x + 0.5f) / n * 2 - 1, (y + 0.5f) / n * 2 - 1);
+                    float a = Mathf.Clamp01(0.5f - BracketsSdf(p) * n * 0.5f);
+                    // dark outline so it reads on bright backgrounds
+                    float o = Mathf.Clamp01(0.5f - (BracketsSdf(p) - 0.09f) * n * 0.5f);
+                    Color c = Color.Lerp(new Color(0, 0, 0, o * 0.8f), color, a);
+                    c.a = Mathf.Max(a, o * 0.8f);
+                    px[y * n + x] = c;
+                }
+            t.SetPixels32(px);
+            t.Apply();
+            return t;
+        }
+
+        // ------------------------------------------------------------------ rasteriser
+
+        static Sprite Get(string key, int size, Func<Vector2, float> sdf, bool border = false)
+        {
+            if (Cache.TryGetValue(key, out var s) && s != null) return s;
+            var t = new Texture2D(size, size, TextureFormat.RGBA32, false) { name = key, wrapMode = TextureWrapMode.Clamp, filterMode = FilterMode.Bilinear };
+            var px = new Color32[size * size];
+            for (int y = 0; y < size; y++)
+                for (int x = 0; x < size; x++)
+                {
+                    var p = new Vector2((x + 0.5f) / size * 2 - 1, (y + 0.5f) / size * 2 - 1);
+                    float a = Mathf.Clamp01(0.5f - sdf(p) * size * 0.5f);
+                    px[y * size + x] = new Color32(255, 255, 255, (byte)(a * 255));
+                }
+            t.SetPixels32(px);
+            t.Apply(false, true);
+            var b = border ? new Vector4(size * 0.3f, size * 0.3f, size * 0.3f, size * 0.3f) : Vector4.zero;
+            s = Sprite.Create(t, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f), 100f, 0, SpriteMeshType.FullRect, b);
+            s.name = key;
+            Cache[key] = s;
+            return s;
+        }
+
+        static float Circle(Vector2 p, Vector2 c, float r) => (p - c).magnitude - r;
+
+        static float Box(Vector2 p, Vector2 c, Vector2 b, float r)
+        {
+            Vector2 d = new Vector2(Mathf.Abs(p.x - c.x), Mathf.Abs(p.y - c.y)) - b + new Vector2(r, r);
+            return new Vector2(Mathf.Max(d.x, 0), Mathf.Max(d.y, 0)).magnitude + Mathf.Min(Mathf.Max(d.x, d.y), 0) - r;
+        }
+
+        static float Segment(Vector2 p, Vector2 a, Vector2 b)
+        {
+            Vector2 pa = p - a, ba = b - a;
+            float h = Mathf.Clamp01(Vector2.Dot(pa, ba) / Vector2.Dot(ba, ba));
+            return (pa - ba * h).magnitude;
+        }
+
+        static float Triangle(Vector2 p, Vector2 a, Vector2 b, Vector2 c)
+        {
+            // exact SDF of a triangle (Inigo Quilez)
+            Vector2 e0 = b - a, e1 = c - b, e2 = a - c;
+            Vector2 v0 = p - a, v1 = p - b, v2 = p - c;
+            Vector2 pq0 = v0 - e0 * Mathf.Clamp01(Vector2.Dot(v0, e0) / Vector2.Dot(e0, e0));
+            Vector2 pq1 = v1 - e1 * Mathf.Clamp01(Vector2.Dot(v1, e1) / Vector2.Dot(e1, e1));
+            Vector2 pq2 = v2 - e2 * Mathf.Clamp01(Vector2.Dot(v2, e2) / Vector2.Dot(e2, e2));
+            float s = Mathf.Sign(e0.x * e2.y - e0.y * e2.x);
+            Vector2 d = Vector2.Min(Vector2.Min(
+                new Vector2(Vector2.Dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x)),
+                new Vector2(Vector2.Dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x))),
+                new Vector2(Vector2.Dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x)));
+            return -Mathf.Sqrt(d.x) * Mathf.Sign(d.y);
+        }
+    }
+
+    /// <summary>Swaps the OS cursor for red hack brackets while the AI hovers a device.</summary>
+    public static class HudCursor
+    {
+        static Texture2D _tex;
+        static bool _on;
+
+        public static void Set(bool hacking)
+        {
+            if (hacking == _on) return;
+            _on = hacking;
+            if (hacking)
+            {
+                if (_tex == null) _tex = Icons.CursorTexture(new Color(1f, 0.2f, 0.25f));
+                Cursor.SetCursor(_tex, new Vector2(16, 16), CursorMode.Auto);
+            }
+            else Cursor.SetCursor(null, Vector2.zero, CursorMode.Auto);
+        }
+    }
+}
