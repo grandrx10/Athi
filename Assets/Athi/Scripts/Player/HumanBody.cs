@@ -6,9 +6,11 @@ namespace Athi
 {
     /// <summary>
     /// Procedural animation for the Gunbound "fellas" rig (adapted from Gunbound's ProceduralAnimator):
-    /// walking gait, airborne tuck, hanging from ledges, pulling up, pushing blocks, head look, and
-    /// two-bone IK that puts the hands on ledges / block faces or in a relaxed "ready" pose in front of
-    /// the camera. In first person only the arms are drawn (the full body still casts the shadow).
+    /// walking gait with swinging arms, crouching, airborne tuck, hanging from ledges (hand over hand),
+    /// pulling up, pushing blocks, carrying / throwing a can, holding a gun (guards), head look, and two-bone IK.
+    /// In first person the whole body except the head is drawn (the full body still casts the shadow),
+    /// and the eye slides forward as you look down so you see your chest and feet, never the inside.
+    /// Works for anything with a Biped state (the human and the guards).
     /// </summary>
     [DefaultExecutionOrder(100)]
     public class HumanBody : MonoBehaviour
@@ -16,7 +18,7 @@ namespace Athi
         [Tooltip("The \"PlayerModel\" object (half-scale fellas rig, hips at the player root).")]
         public Transform model;
 
-        [Header("Hands (eye space: x right, y up, z forward)")]
+        [Header("Carried can (eye space: x right, y up, z forward)")]
         public Vector3 readyHand = new(0.2f, -0.3f, 0.42f);
         public float palmDistance = 0.08f;
         public float maxReadyPitch = 35f;
@@ -27,29 +29,42 @@ namespace Athi
         public float maxStride = 0.42f;
         public float stepHeight = 0.12f;
 
-        public Vector3 EyePosition { get; private set; }
+        [Header("Arm swing (degrees)")]
+        public float walkSwing = 22f;
+        public float runSwing = 42f;
 
-        HumanPlayer _p;
+        [Header("First person camera")]
+        [Tooltip("How far in front of the head the eye sits looking straight ahead.")]
+        public float eyeForward = 0.08f;
+        [Tooltip("Extra forward slide when looking straight down (so you look over your chest, not into it).")]
+        public float eyeForwardDown = 0.2f;
+
+        public Vector3 EyePosition { get; private set; }
+        /// <summary>Right palm after posing (for held items / guns).</summary>
+        public Vector3 RightPalm { get; private set; }
+        public Vector3 RightHandDir { get; private set; } = Vector3.forward;
+
+        Biped _p;
         Transform _model, _rigRoot, _pelvis, _chest, _head;
         Limb _armL, _armR, _legL, _legR;
         readonly List<(Transform t, Quaternion r, Vector3 p)> _bind = new();
         float _eyeHeight = 0.865f;
         bool _ok;
 
-        SkinnedMeshRenderer _arms;
+        SkinnedMeshRenderer _fpBody;
         readonly List<SkinnedMeshRenderer> _bodies = new();
         bool _firstPerson;
 
-        float _phase, _moveW, _airW, _hangW, _pushW, _climbW, _handW;
+        float _phase, _moveW, _airW, _hangW, _pushW, _climbW, _handW, _crouchW, _carryW, _rifleW, _runW;
         Vector3 _footL, _footR;
         Quaternion _sway = Quaternion.identity;
         float _lastViewYaw, _lastViewPitch;
 
-        class Limb { public Transform root, upper, lower, end, tip; public float side; }
+        class Limb { public Transform root, upper, lower, end, tip; public float side, a, b; }
 
         public void Init(Transform model)
         {
-            _p = GetComponent<HumanPlayer>();
+            _p = GetComponent<Biped>();
             if (model == null) model = this.model;
             _model = model;
             this.model = model;
@@ -71,7 +86,7 @@ namespace Athi
             _ok = _rigRoot && _pelvis && _chest && _head && _armL != null && _armR != null && _legL != null && _legR != null;
             if (!_ok) Debug.LogWarning("[Athi] Player rig bones not found; the body won't animate.");
 
-            BuildFirstPersonArms();
+            BuildFirstPersonBody();
             SetFirstPerson(false);
             EyePosition = transform.position + Vector3.up * _eyeHeight;
         }
@@ -82,41 +97,43 @@ namespace Athi
         {
             if (!b.TryGetValue(n, out var root) || !b.TryGetValue(n + ".001", out var up) || !b.TryGetValue(n + ".002", out var lo) ||
                 !b.TryGetValue(n + ".003", out var end) || !b.TryGetValue(n + ".003_end", out var tip)) return null;
-            return new Limb { root = root, upper = up, lower = lo, end = end, tip = tip, side = side };
+            return new Limb
+            {
+                root = root, upper = up, lower = lo, end = end, tip = tip, side = side,
+                a = Vector3.Distance(up.position, lo.position), b = Vector3.Distance(lo.position, end.position),
+            };
         }
 
-        // ------------------------------------------------------------------ first person arms
+        // ------------------------------------------------------------------ first person body (everything but the head)
 
-        static readonly HashSet<string> ArmBones = new()
-        {
-            "Arm L.001", "Arm L.002", "Arm L.003", "Arm L.003_end",
-            "Arm R.001", "Arm R.002", "Arm R.003", "Arm R.003_end",
-        };
-        static readonly Dictionary<Mesh, Mesh> ArmMeshCache = new();
+        static readonly Dictionary<Mesh, Mesh> HeadlessCache = new();
 
-        void BuildFirstPersonArms()
+        void BuildFirstPersonBody()
         {
+            var headBones = new HashSet<Transform>();
+            if (_head != null) foreach (var t in _head.GetComponentsInChildren<Transform>(true)) headBones.Add(t);
             foreach (var smr in _model.GetComponentsInChildren<SkinnedMeshRenderer>(true))
             {
+                if (smr.name == "FP_Body") continue;
                 _bodies.Add(smr);
-                if (_arms != null) continue;
+                if (_fpBody != null || headBones.Count == 0) continue;
                 var mesh = smr.sharedMesh;
                 if (mesh == null || !mesh.isReadable) continue;
-                var armMesh = GetArmMesh(mesh, smr.bones);
-                if (armMesh == null) continue;
-                var go = new GameObject("FP_Arms");
+                var headless = GetHeadlessMesh(mesh, smr.bones, headBones);
+                if (headless == null) continue;
+                var go = new GameObject("FP_Body");
                 go.layer = gameObject.layer;
                 go.transform.SetParent(smr.transform.parent, false);
                 go.transform.localPosition = smr.transform.localPosition;
                 go.transform.localRotation = smr.transform.localRotation;
                 go.transform.localScale = smr.transform.localScale;
-                _arms = go.AddComponent<SkinnedMeshRenderer>();
-                _arms.sharedMesh = armMesh;
-                _arms.bones = smr.bones;
-                _arms.rootBone = smr.rootBone;
-                _arms.sharedMaterials = smr.sharedMaterials;
-                _arms.updateWhenOffscreen = true;
-                _arms.shadowCastingMode = ShadowCastingMode.Off;
+                _fpBody = go.AddComponent<SkinnedMeshRenderer>();
+                _fpBody.sharedMesh = headless;
+                _fpBody.bones = smr.bones;
+                _fpBody.rootBone = smr.rootBone;
+                _fpBody.sharedMaterials = smr.sharedMaterials;
+                _fpBody.updateWhenOffscreen = true;
+                _fpBody.shadowCastingMode = ShadowCastingMode.Off;
             }
         }
 
@@ -128,44 +145,45 @@ namespace Athi
                 smr.shadowCastingMode = fp ? ShadowCastingMode.ShadowsOnly : ShadowCastingMode.On;
                 smr.updateWhenOffscreen = true;
             }
-            if (_arms != null) _arms.enabled = fp;
+            if (_fpBody != null) _fpBody.enabled = fp;
         }
 
-        static Mesh GetArmMesh(Mesh src, Transform[] bones)
+        /// <summary>The body mesh without the triangles skinned to the head (and the top of the neck).</summary>
+        static Mesh GetHeadlessMesh(Mesh src, Transform[] bones, HashSet<Transform> headBones)
         {
-            if (ArmMeshCache.TryGetValue(src, out var cached) && cached != null) return cached;
-            var armIndex = new bool[bones.Length];
+            if (HeadlessCache.TryGetValue(src, out var cached) && cached != null) return cached;
+            var isHeadBone = new bool[bones.Length];
             bool any = false;
             for (int i = 0; i < bones.Length; i++)
-                if (bones[i] != null && ArmBones.Contains(bones[i].name)) { armIndex[i] = true; any = true; }
+                if (bones[i] != null && headBones.Contains(bones[i])) { isHeadBone[i] = true; any = true; }
             if (!any) return null;
             var weights = src.boneWeights;
             if (weights == null || weights.Length != src.vertexCount) return null;
-            var isArm = new bool[weights.Length];
+            var isHead = new bool[weights.Length];
             for (int v = 0; v < weights.Length; v++)
             {
                 var w = weights[v];
-                float a = 0f;
-                if (w.boneIndex0 < armIndex.Length && armIndex[w.boneIndex0]) a += w.weight0;
-                if (w.boneIndex1 < armIndex.Length && armIndex[w.boneIndex1]) a += w.weight1;
-                if (w.boneIndex2 < armIndex.Length && armIndex[w.boneIndex2]) a += w.weight2;
-                if (w.boneIndex3 < armIndex.Length && armIndex[w.boneIndex3]) a += w.weight3;
-                isArm[v] = a >= 0.5f;
+                float h = 0f;
+                if (w.boneIndex0 < isHeadBone.Length && isHeadBone[w.boneIndex0]) h += w.weight0;
+                if (w.boneIndex1 < isHeadBone.Length && isHeadBone[w.boneIndex1]) h += w.weight1;
+                if (w.boneIndex2 < isHeadBone.Length && isHeadBone[w.boneIndex2]) h += w.weight2;
+                if (w.boneIndex3 < isHeadBone.Length && isHeadBone[w.boneIndex3]) h += w.weight3;
+                isHead[v] = h >= 0.3f; // a bit generous, so no neck ring floats in front of the eye
             }
             var mesh = Instantiate(src);
-            mesh.name = src.name + "_Arms";
+            mesh.name = src.name + "_Headless";
             for (int s = 0; s < src.subMeshCount; s++)
             {
                 var tris = src.GetTriangles(s);
-                var kept = new List<int>(tris.Length / 4);
+                var kept = new List<int>(tris.Length);
                 for (int t = 0; t + 2 < tris.Length; t += 3)
-                    if (isArm[tris[t]] && isArm[tris[t + 1]] && isArm[tris[t + 2]])
+                    if (!isHead[tris[t]] && !isHead[tris[t + 1]] && !isHead[tris[t + 2]])
                     {
                         kept.Add(tris[t]); kept.Add(tris[t + 1]); kept.Add(tris[t + 2]);
                     }
                 mesh.SetTriangles(kept, s);
             }
-            ArmMeshCache[src] = mesh;
+            HeadlessCache[src] = mesh;
             return mesh;
         }
 
@@ -174,12 +192,13 @@ namespace Athi
         void LateUpdate()
         {
             float dt = Time.deltaTime;
+            if (_p == null) return;
             var mode = _p.Mode;
             transform.rotation = Quaternion.Euler(0, _p.BodyYaw, 0);
             Quaternion view = _p.ViewRotation;
             if (!_ok)
             {
-                EyePosition = transform.position + Vector3.up * _eyeHeight;
+                EyePosition = transform.position + Vector3.up * (_eyeHeight - HumanPlayer.CrouchDrop * _p.Crouch);
                 return;
             }
 
@@ -197,7 +216,11 @@ namespace Athi
             _climbW = Mathf.Lerp(_climbW, mode == HumanMode.Climb ? 1 : 0, k);
             _pushW = Mathf.Lerp(_pushW, mode == HumanMode.Push ? 1 : 0, k);
             _moveW = Mathf.Lerp(_moveW, grounded ? Mathf.Clamp01(speed / 3f) : 0, k);
+            _runW = Mathf.Lerp(_runW, grounded ? Mathf.Clamp01((speed - 4.6f) / 2f) : 0, 1f - Mathf.Exp(-6f * dt));
             _handW = Mathf.Lerp(_handW, _p.HandWeight, 1f - Mathf.Exp(-20f * dt));
+            _crouchW = _p.Crouch;
+            _carryW = Mathf.Lerp(_carryW, _p.Hands == HandPose.Carry || _p.ThrowT > 0f ? 1 : 0, 1f - Mathf.Exp(-14f * dt));
+            _rifleW = Mathf.Lerp(_rifleW, _p.Hands == HandPose.Rifle ? 1 : 0, 1f - Mathf.Exp(-14f * dt));
 
             // ---- reset to bind pose ----
             foreach (var (bt, br, bp) in _bind) { bt.localRotation = br; bt.localPosition = bp; }
@@ -210,40 +233,47 @@ namespace Athi
             // ---- gait ----
             if (grounded)
             {
-                float cycle = Mathf.Clamp(1.3f + speed * 0.11f, 1.3f, 3.6f);
+                float cycle = Mathf.Clamp(1.3f + speed * 0.11f, 1.3f, 3.6f) * Mathf.Lerp(1f, 0.75f, _crouchW);
                 _phase += Mathf.PI * 2f * speed * dt / cycle;
             }
             else if (hanging) _phase += Mathf.PI * 2f * Mathf.Abs(lv.x) * dt / 1.2f; // little kicks while shimmying
             _phase = Mathf.Repeat(_phase, Mathf.PI * 2f);
-            float bob = (Mathf.Cos(_phase * 2f) * 0.5f - 0.5f) * 0.05f * _moveW;
+            float bob = (Mathf.Cos(_phase * 2f) * 0.5f - 0.5f) * Mathf.Lerp(0.05f, 0.07f, _runW) * _moveW;
+            float drop = HumanPlayer.CrouchDrop * _crouchW;
 
             // ---- hips & spine ----
-            _rigRoot.position += fUp * bob;
-            float lean = Mathf.Clamp(lv.z * 0.9f, -6f, 10f) * _moveW + _airW * 6f + _pushW * 16f + _hangW * 4f;
+            _rigRoot.position += fUp * (bob - drop);
+            float lean = Mathf.Clamp(lv.z * 0.9f, -6f, 10f) * _moveW + _runW * 4f + _airW * 6f + _pushW * 16f + _hangW * 4f + _crouchW * 14f;
             _pelvis.rotation = Quaternion.AngleAxis(lean, fRight) * _pelvis.rotation;
+            // shoulders counter-rotate against the hips a little while walking
+            float twist = Mathf.Sin(_phase) * 6f * _moveW * Mathf.Sign(moveDir.z + 0.01f);
 
             // head follows the view (including turning around while hanging)
             float yawDelta = Mathf.Clamp(Mathf.DeltaAngle(_p.BodyYaw, _p.ViewYaw), -85f, 85f);
             float p = Mathf.Clamp(_p.ViewPitch, -85f, 85f);
-            _chest.rotation = Quaternion.AngleAxis(yawDelta * 0.25f, fUp) * Quaternion.AngleAxis(p * 0.3f - lean * 0.3f, fRight) * _chest.rotation;
+            _chest.rotation = Quaternion.AngleAxis(yawDelta * 0.25f + twist, fUp) * Quaternion.AngleAxis(p * 0.3f - lean * 0.3f, fRight) * _chest.rotation;
             Vector3 headRight = Quaternion.AngleAxis(yawDelta, fUp) * fRight;
-            _head.rotation = Quaternion.AngleAxis(p * 0.6f - lean * 0.6f, headRight) * Quaternion.AngleAxis(yawDelta * 0.75f, fUp) * _head.rotation;
+            _head.rotation = Quaternion.AngleAxis(p * 0.6f - lean * 0.6f, headRight) * Quaternion.AngleAxis(yawDelta * 0.75f - twist, fUp) * _head.rotation;
 
-            // ---- eyes ----
-            EyePosition = origin + fUp * _eyeHeight + (view * Vector3.forward) * 0.07f;
+            // ---- eyes: slide forward (over the chest) as you look down, so the camera never ends up inside the body ----
+            Vector3 viewFlat = view * Vector3.forward;
+            viewFlat.y = 0;
+            viewFlat = viewFlat.sqrMagnitude > 1e-4f ? viewFlat.normalized : fFwd;
+            float down = Mathf.Clamp01(_p.ViewPitch / 80f);
+            float fwd = eyeForward + eyeForwardDown * down * down * (1f - _hangW);
+            EyePosition = origin + fUp * (_eyeHeight - drop + bob * 0.5f + 0.03f * down) + viewFlat * fwd;
 
             // ---- arms ----
-            PoseArms(dt, view, fRight, fUp, fFwd, mode);
+            PoseArms(dt, view, fRight, fUp, fFwd, mode, moveDir);
 
             // ---- legs ----
             SolveLeg(_legL, ref _footL, 0f, dt, origin, frame, moveDir, speed, grounded);
             SolveLeg(_legR, ref _footR, Mathf.PI, dt, origin, frame, moveDir, speed, grounded);
         }
 
-        void PoseArms(float dt, Quaternion view, Vector3 fRight, Vector3 fUp, Vector3 fFwd, HumanMode mode)
+        void PoseArms(float dt, Quaternion view, Vector3 fRight, Vector3 fUp, Vector3 fFwd, HumanMode mode, Vector3 moveDir)
         {
-            // relaxed "ready" pose in front of the camera, so you always see your hands.
-            // It lags behind fast mouse moves a little (sway) and bobs with the walk.
+            // the carry pose lags behind fast mouse moves a little (sway)
             float yawD = Mathf.DeltaAngle(_lastViewYaw, _p.ViewYaw);
             float pitchD = _p.ViewPitch - _lastViewPitch;
             _lastViewYaw = _p.ViewYaw;
@@ -254,43 +284,99 @@ namespace Athi
 
             float readyPitch = Mathf.Clamp(_p.ViewPitch, -maxReadyPitch, maxReadyPitch);
             Quaternion readyRot = Quaternion.Euler(readyPitch, _p.ViewYaw, 0) * _sway;
-            Vector3 eyeBase = _model.position + fUp * _eyeHeight;
-            float walk = _moveW;
+            Quaternion aimRot = Quaternion.Euler(Mathf.Clamp(_p.ViewPitch, -70f, 70f), _p.ViewYaw, 0);
+            Vector3 eyeBase = _model.position + fUp * (_eyeHeight - HumanPlayer.CrouchDrop * _crouchW);
 
             Vector3 n = _p.WallNormal.sqrMagnitude > 0.1f ? _p.WallNormal.normalized : -fFwd;
             bool ledge = mode == HumanMode.Hang || mode == HumanMode.Climb || (_hangW > 0.5f && _handW > 0.01f);
+            // walking backwards: the arms still swing against the legs
+            float gaitSign = moveDir.z < -0.3f ? -1f : 1f;
 
             for (int i = 0; i < 2; i++)
             {
                 var arm = i == 0 ? _armL : _armR;
                 float side = arm.side;
-                float swing = Mathf.Sin(_phase + (side > 0 ? 0f : Mathf.PI));
-                Vector3 off = new(readyHand.x * side, readyHand.y + Mathf.Abs(swing) * 0.015f * walk + _airW * 0.06f,
-                    readyHand.z + swing * 0.03f * walk);
-                Vector3 readyPalm = eyeBase + readyRot * off;
-                Vector3 readyDir = (readyRot * new Vector3(-0.15f * side, 0.15f, 1f)).normalized;
+                Vector3 shoulder = arm.upper.position;
 
-                Vector3 contact = side < 0 ? _p.HandL : _p.HandR;
-                Vector3 contactDir = ledge
-                    ? (-n * 0.7f + Vector3.down * 0.9f).normalized       // fingers curl over the lip
-                    : (Vector3.up * 0.9f - n * 0.1f - Vector3.Cross(Vector3.up, -n) * (0.15f * side)).normalized; // palms up the face, fingers in a little
+                // ---- free: swing at the sides, opposite to the leg on the same side ----
+                float legFwd = Mathf.Sin(_phase + (side > 0 ? Mathf.PI : 0f)); // +1 = that side's foot is forward
+                float amp = Mathf.Lerp(walkSwing, runSwing, _runW) * _moveW;
+                float swing = -legFwd * gaitSign * amp + _crouchW * 12f;
+                float elbow = Mathf.Lerp(10f, 85f, _runW) + Mathf.Max(0f, swing) * 0.5f * (0.4f + _runW) + _crouchW * 20f;
+                Vector3 hang = (-fUp + fRight * (side * 0.1f)).normalized;
+                // in the air the arms come up and out for balance
+                hang = Vector3.Slerp(hang, (-fUp * 0.45f + fRight * (side * 0.85f) + fFwd * 0.15f).normalized, _airW * 0.6f);
+                elbow = Mathf.Lerp(elbow, 35f, _airW);
+                Vector3 upperDir = Quaternion.AngleAxis(-swing, fRight) * hang;
+                Vector3 elbowPos = shoulder + upperDir * arm.a;
+                Vector3 foreDir = Quaternion.AngleAxis(-(swing + elbow), fRight) * hang;
+                Vector3 freePalm = elbowPos + foreDir * (arm.b + palmDistance);
+                Vector3 freeDir = (foreDir + fRight * (-side * 0.08f)).normalized;
+                Vector3 freePole = elbowPos + (elbowPos - (shoulder + freePalm) * 0.5f) - fFwd * 0.08f + fRight * (side * 0.04f);
 
+                Vector3 palm = freePalm, dir = freeDir, pole = freePole;
+
+                // ---- carrying a can (right hand) / throwing it ----
+                if (side > 0 && _carryW > 0.001f)
+                {
+                    Vector3 off = readyHand;
+                    if (_p.ThrowT > 0f)
+                    {
+                        float u = 1f - _p.ThrowT;
+                        Vector3 back = new(0.32f, 0.02f, -0.05f), thru = new(0.1f, -0.12f, 0.62f);
+                        off = u < 0.3f ? Vector3.Lerp(back, thru, Smooth(u / 0.3f)) : Vector3.Lerp(thru, readyHand, Smooth((u - 0.3f) / 0.7f));
+                    }
+                    Vector3 carryPalm = eyeBase + readyRot * off;
+                    Vector3 carryDir = (readyRot * new Vector3(-0.15f, 0.15f, 1f)).normalized;
+                    Vector3 carryPole = shoulder - fUp * 0.6f + fRight * 0.45f - fFwd * 0.15f;
+                    palm = Vector3.Lerp(palm, carryPalm, _carryW);
+                    dir = Vector3.Slerp(dir, carryDir, _carryW).normalized;
+                    pole = Vector3.Lerp(pole, carryPole, _carryW);
+                }
+
+                // ---- holding a gun: right hand on the grip, left under the barrel ----
+                if (_rifleW > 0.001f)
+                {
+                    Vector3 off = side > 0 ? new Vector3(0.16f, -0.24f, 0.3f) : new Vector3(0.03f, -0.21f, 0.6f);
+                    Vector3 gunPalm = eyeBase + aimRot * off;
+                    Vector3 gunDir = side > 0 ? aimRot * Vector3.forward : (aimRot * new Vector3(0.5f, 0.3f, 1f)).normalized;
+                    Vector3 gunPole = shoulder - fUp * 0.7f + fRight * (side * 0.35f) - fFwd * 0.1f;
+                    palm = Vector3.Lerp(palm, gunPalm, _rifleW);
+                    dir = Vector3.Slerp(dir, gunDir, _rifleW).normalized;
+                    pole = Vector3.Lerp(pole, gunPole, _rifleW);
+                }
+
+                // ---- hands on a ledge / block face ----
                 float w = _handW;
-                Vector3 palm = Vector3.Lerp(readyPalm, contact, w);
-                Vector3 dir = Vector3.Slerp(readyDir, contactDir, w).normalized;
+                if (w > 0.001f)
+                {
+                    Vector3 contact = side < 0 ? _p.HandL : _p.HandR;
+                    Vector3 contactDir = ledge
+                        ? (-n * 0.7f + Vector3.down * 0.9f).normalized       // fingers curl over the lip
+                        : (Vector3.up * 0.9f - n * 0.1f - Vector3.Cross(Vector3.up, -n) * (0.15f * side)).normalized; // palms up the face, fingers in a little
+                    // hanging: elbows out to the sides. pushing: elbows down and tucked, so the upper arms
+                    // don't swing out and back past the camera
+                    Vector3 poleContact = ledge
+                        ? shoulder + fRight * (side * 0.6f) - fUp * 0.15f + n * 0.35f
+                        : shoulder - fUp * 0.8f + fRight * (side * 0.2f) + fFwd * 0.1f;
+                    palm = Vector3.Lerp(palm, contact, w);
+                    dir = Vector3.Slerp(dir, contactDir, w).normalized;
+                    pole = Vector3.Lerp(pole, poleContact, w);
+                }
 
-                Vector3 poleReady = arm.upper.position - fUp * 0.6f + fRight * (side * 0.45f) - fFwd * 0.15f;
-                // hanging: elbows out to the sides. pushing: elbows down and tucked, so the upper arms
-                // don't swing out and back past the camera
-                Vector3 poleContact = ledge
-                    ? arm.upper.position + fRight * (side * 0.6f) - fUp * 0.15f + n * 0.35f
-                    : arm.upper.position - fUp * 0.8f + fRight * (side * 0.2f) + fFwd * 0.1f;
-                Vector3 pole = Vector3.Lerp(poleReady, poleContact, w);
+                // shoulders shrug up to reach a ledge; stay put otherwise
+                float reach = Mathf.Lerp(Mathf.Lerp(0.05f, 0.15f, Mathf.Max(_carryW * (side > 0 ? 1 : 0), _rifleW)), ledge ? 0.45f : 0.12f, w);
+                SolveArm(arm, palm - dir * palmDistance, dir, pole, reach);
 
-                // shoulders shrug up to reach a ledge; stay put for pushing
-                SolveArm(arm, palm - dir * palmDistance, dir, pole, Mathf.Lerp(0.15f, ledge ? 0.45f : 0.12f, w));
+                if (side > 0)
+                {
+                    RightHandDir = dir;
+                    RightPalm = arm.end.position + dir * palmDistance;
+                }
             }
         }
+
+        static float Smooth(float x) => x * x * (3f - 2f * x);
 
         void SolveArm(Limb arm, Vector3 wristTarget, Vector3 handDir, Vector3 pole, float clavicleReach)
         {
@@ -311,7 +397,7 @@ namespace Athi
             // ground gait
             float ph = _phase + phaseOffset;
             float stride = Mathf.Clamp(speed * 0.045f, 0f, maxStride) * _moveW;
-            Vector3 g = new Vector3(side * stanceWidth, groundY, side * -0.03f) + Vector3.back * (0.18f * _pushW);
+            Vector3 g = new Vector3(side * (stanceWidth + 0.05f * _crouchW), groundY, side * -0.03f + 0.04f * _crouchW) + Vector3.back * (0.18f * _pushW);
             g += moveDir * (Mathf.Sin(ph) * stride);
             g.y += Mathf.Max(0f, Mathf.Cos(ph)) * (stepHeight * Mathf.Clamp01(stride * 4f) + stride * 0.3f);
 

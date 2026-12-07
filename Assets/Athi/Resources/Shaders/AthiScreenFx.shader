@@ -1,7 +1,8 @@
 // Full-screen effects for the AI player (used by a URP "Full Screen Pass Renderer Feature").
 // Driven by global floats set from ScreenFx.cs:
 //   _AthiHackFx  0..1  zooming through the network: radial streak + red afterimages + data bands
-//   _AthiCamFx   0..1  looking through a security camera: fisheye, CCTV grade, scanlines, REC dot
+//   _AthiCamFx   0..1  looking through a security camera: a light touch (slight lens bend, faint scanlines,
+//                      corner brackets, REC dot) so it still reads like a normal view
 //   _AthiStatic  0..1  burst of static (arriving in / leaving a device)
 Shader "Athi/ScreenFx"
 {
@@ -60,15 +61,12 @@ Shader "Athi/ScreenFx"
                 // ---------------- camera lens (fisheye) ----------------
                 float2 cc = uv * 2 - 1;
                 float r2 = dot(cc, cc);
-                float2 lensUv = (cc * (1 + 0.14 * r2 * cam) / (1 + 0.14 * cam * 0.5)) * 0.5 + 0.5;
-                // slight horizontal jitter lines
-                float jitterRow = floor(uv.y * 90 + floor(t * 8) * 13);
-                lensUv.x += (Hash(float2(jitterRow, floor(t * 12))) - 0.5) * 0.004 * cam * step(0.93, Hash(float2(jitterRow, 3.1)));
+                float2 lensUv = (cc * (1 + 0.035 * r2 * cam) / (1 + 0.035 * cam * 0.5)) * 0.5 + 0.5;
 
                 half3 col;
                 if (cam > 0.001)
                 {
-                    float2 dir = (lensUv - 0.5) * 0.006 * cam;
+                    float2 dir = (lensUv - 0.5) * 0.0015 * cam;
                     col.r = Sample(lensUv + dir).r;
                     col.g = Sample(lensUv).g;
                     col.b = Sample(lensUv - dir).b;
@@ -104,23 +102,24 @@ Shader "Athi/ScreenFx"
                 // ---------------- security camera grade ----------------
                 if (cam > 0.001)
                 {
+                    // keep the real colours, just a touch cooler and flatter
                     half lum = dot(col, half3(0.299, 0.587, 0.114));
-                    half3 cctv = lum * half3(0.72, 1.0, 0.86) * 1.1 + half3(0.02, 0.04, 0.03);
-                    half3 graded = lerp(col, cctv, 0.78);
+                    half3 cctv = lum * half3(0.9, 1.0, 1.02) + half3(0.01, 0.015, 0.02);
+                    half3 graded = lerp(col, cctv, 0.15);
 
                     // scanlines + rolling bright band
-                    float scan = 0.86 + 0.14 * sin(uv.y * _ScreenParams.y * 1.2);
+                    float scan = 0.975 + 0.025 * sin(uv.y * _ScreenParams.y * 1.2);
                     float roll = frac(uv.y * 0.6 - t * 0.12);
                     float rollBand = smoothstep(0.0, 0.04, roll) * (1 - smoothstep(0.04, 0.12, roll));
                     graded *= scan;
-                    graded += rollBand * 0.06;
+                    graded += rollBand * 0.012;
 
                     // grain
                     float n = Hash(uv * _ScreenParams.xy + frac(t * 37.0) * 100);
-                    graded += (n - 0.5) * 0.09;
+                    graded += (n - 0.5) * 0.02;
 
                     // vignette & black outside the bent lens
-                    graded *= 1 - smoothstep(0.55, 1.35, length(cc)) * 0.85;
+                    graded *= 1 - smoothstep(0.75, 1.45, length(cc)) * 0.3;
                     float outside = step(1, max(abs(lensUv.x - 0.5), abs(lensUv.y - 0.5)) * 2);
                     graded *= 1 - outside;
 
@@ -138,12 +137,8 @@ Shader "Athi/ScreenFx"
                     float dotMask = 1 - smoothstep(0.012, 0.015, length(p - dotPos));
                     float blink = step(0.45, frac(t * 0.9));
 
-                    // centre reticle: small open square
-                    float ret = abs(Box(p, float2(0.018, 0.018)));
-                    float reticle = 1 - smoothstep(0.0015, 0.003, ret);
 
-                    graded = lerp(graded, half3(0.85, 1.0, 0.9), bracket * 0.8);
-                    graded = lerp(graded, half3(0.85, 1.0, 0.9), reticle * 0.6);
+                    graded = lerp(graded, half3(1.0, 1.0, 1.0), bracket * 0.45);
                     graded = lerp(graded, half3(1.0, 0.12, 0.1), dotMask * blink);
 
                     col = lerp(col, graded, cam);

@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using Unity.Netcode;
 using UnityEngine;
 using UnityEngine.InputSystem;
@@ -7,14 +8,24 @@ namespace Athi
     /// <summary>
     /// The AI player's view and hacking.
     ///   Orbit:   third-person view of the human with a free mouse cursor. Hold right mouse to orbit, scroll to zoom.
-    ///            Hover a hackable device to highlight it, left click to hack it.
+    ///            Every hackable device in view has a marker (circle + icon); hover it (or the device) to highlight,
+    ///            left click to hack it.
     ///   Transit: the view zooms along a curve to the device, leaving 0s/1s and red afterimages.
-    ///   Possess: first person through the device. Mouse looks around (within its limits). Click another device
-    ///            under the crosshair to jump to it. R returns to the human (also mid-zoom).
+    ///   Possess: first person through the device with a free cursor. Push the mouse against a screen edge to turn
+    ///            that way (or hold right mouse to drag the view). Click another device's marker to jump to it.
+    ///            R returns to the human (also mid-zoom).
+    ///   Devices that aren't possessable (vending machines) are triggered on the spot instead of zoomed into.
     /// </summary>
     public class AIController : MonoBehaviour
     {
         public const string Msg = "athi.ai";
+
+        [Tooltip("Turn speed (degrees/second) with the cursor right at the screen edge.")]
+        public float edgeTurnSpeed = 110f;
+        [Tooltip("Width of the edge band that turns the camera, as a fraction of the screen height.")]
+        public float edgeBand = 0.08f;
+        [Tooltip("Hover radius of a marker, in pixels at 1080p.")]
+        public float markerRadius = 38f;
 
         enum State { Orbit, Transit, Possess }
 
@@ -34,8 +45,15 @@ namespace Athi
         public bool Active { get; private set; }
         public bool HoveringDevice => _hover != null;
         public bool InDevice => _state == State.Possess;
-        /// <summary>Cursor locked while looking through a device (or flying into one); free in third person.</summary>
-        public bool WantsCursorLock => _state == State.Possess || (_state == State.Transit && !_toPlayer);
+        public Hackable Hovered => _hover;
+        /// <summary>Cursor hidden and locked mid-zoom; free (and kept in the window while in a device) otherwise.</summary>
+        public CursorLockMode CursorMode => _state == State.Transit ? CursorLockMode.Locked : _state == State.Possess ? CursorLockMode.Confined : CursorLockMode.None;
+        public bool CursorVisible => _state != State.Transit;
+
+        /// <summary>Devices with an on-screen marker this frame, and where (screen pixels).</summary>
+        public readonly List<Hackable> Markers = new();
+        public readonly List<Vector2> MarkerScreen = new();
+        public bool ShowMarkers => Active && _state != State.Transit;
 
         public void Begin(HumanPlayer human, Camera cam)
         {
@@ -62,6 +80,8 @@ namespace Athi
                 else Arrive();
             }
             SetHover(null);
+            Markers.Clear();
+            MarkerScreen.Clear();
             HudCursor.Set(false);
             ScreenFx.Hack = 0f;
             ScreenFx.CamTarget = 0f;
@@ -109,7 +129,8 @@ namespace Athi
                 case State.Transit: TickTransit(dt, r); break;
                 case State.Possess: TickPossess(r); break;
             }
-            HudCursor.Set(_state == State.Orbit && _hover != null);
+            if (_state == State.Transit) { Markers.Clear(); MarkerScreen.Clear(); }
+            HudCursor.Set(_state != State.Transit && _hover != null);
 
             _sendTimer -= dt;
             if (_sendTimer <= 0f) { _sendTimer = 1f / 20f; SendNow(); }
@@ -141,8 +162,9 @@ namespace Athi
             _cam.fieldOfView = Mathf.Lerp(_cam.fieldOfView, 70f, 1f - Mathf.Exp(-8f * dt));
 
             bool canHover = !Inp.RightHeld && MouseInWindow();
-            UpdateHover(canHover ? _cam.ScreenPointToRay(Inp.MousePosition) : (Ray?)null, null);
-            if (_hover != null && Inp.LeftDown) BeginTransit(_hover, false);
+            UpdateMarkers(null);
+            UpdateHover(canHover, null);
+            if (_hover != null && Inp.LeftDown) Hack(_hover);
         }
 
         void TickTransit(float dt, bool r)
@@ -173,13 +195,55 @@ namespace Athi
         {
             if (_current == null) { BeginTransit(null, true); return; }
             if (r) { BeginTransit(null, true); return; }
-            if (Cursor.lockState == CursorLockMode.Locked) _current.Control(Inp.LookDelta);
+
+            // turn by pushing the cursor against an edge of the screen (or drag with right mouse)
+            bool inWindow = MouseInWindow() && Application.isFocused;
+            if (Inp.RightHeld) _current.Control(Inp.LookDelta);
+            else if (inWindow) _current.Control(EdgeTurn() * (edgeTurnSpeed * Time.deltaTime));
+
             var vp = _current.ViewPoint;
             _cam.transform.SetPositionAndRotation(vp.position, vp.rotation);
             _cam.fieldOfView = _current.ViewFov;
 
-            UpdateHover(_cam.ViewportPointToRay(new Vector3(0.5f, 0.5f, 0f)), _current);
-            if (_hover != null && Inp.LeftDown) BeginTransit(_hover, false);
+            UpdateMarkers(_current);
+            UpdateHover(inWindow && !Inp.RightHeld, _current);
+            if (_hover != null && Inp.LeftDown) Hack(_hover);
+        }
+
+        /// <summary>-1..1 per axis: how far into the edge band the cursor is (0 in the middle of the screen).</summary>
+        Vector2 EdgeTurn()
+        {
+            if (Inp.Blocked) return Vector2.zero;
+            Vector2 m = Inp.MousePosition;
+            float band = Mathf.Max(8f, Screen.height * edgeBand);
+            float x = 0f, y = 0f;
+            if (m.x < band) x = -(1f - m.x / band);
+            else if (m.x > Screen.width - band) x = (m.x - (Screen.width - band)) / band;
+            if (m.y < band) y = -(1f - m.y / band);
+            else if (m.y > Screen.height - band) y = (m.y - (Screen.height - band)) / band;
+            // ease in, so the band's inner part is gentle
+            x = Mathf.Sign(x) * Mathf.Clamp01(x * x);
+            y = Mathf.Sign(y) * Mathf.Clamp01(y * y);
+            return new Vector2(x, y);
+        }
+
+        /// <summary>Click on a device: zoom into it, or trigger it from here.</summary>
+        void Hack(Hackable h)
+        {
+            if (h.Possessable)
+            {
+                BeginTransit(h, false);
+                return;
+            }
+            if (!h.Available) return;
+            // a burst of data flies from the AI's eye to the device, which goes off
+            Vector3 from = _cam.transform.position, to = h.MarkerPoint;
+            float dist = Vector3.Distance(from, to);
+            Vector3 ctrl = (from + to) * 0.5f + Vector3.up * Mathf.Min(dist * 0.2f, 4f);
+            DataTrail.Spawn(from, ctrl, to, Mathf.Clamp(0.3f + dist * 0.02f, 0.35f, 0.8f), broadcast: true);
+            ScreenFx.Burst(0.2f);
+            h.Flash();
+            h.RequestActivate();
         }
 
         // ------------------------------------------------------------------ transitions
@@ -256,21 +320,70 @@ namespace Athi
 
         readonly RaycastHit[] _hits = new RaycastHit[16];
 
-        void UpdateHover(Ray? ray, Hackable exclude)
+        /// <summary>Finds every device in front of the camera that isn't hidden behind something.</summary>
+        void UpdateMarkers(Hackable exclude)
+        {
+            Markers.Clear();
+            MarkerScreen.Clear();
+            Vector3 eye = _cam.transform.position;
+            foreach (var h in Hackable.All)
+            {
+                if (h == null || h == exclude) continue;
+                Vector3 p = h.MarkerPoint;
+                Vector3 sp = _cam.WorldToScreenPoint(p);
+                if (sp.z < 0.2f || sp.x < 0 || sp.y < 0 || sp.x > Screen.width || sp.y > Screen.height) continue;
+                if (Blocked(eye, p, h, exclude)) continue;
+                Markers.Add(h);
+                MarkerScreen.Add(new Vector2(sp.x, sp.y));
+            }
+        }
+
+        /// <summary>Something other than the device itself (or the one we're in) is between the eye and it.</summary>
+        bool Blocked(Vector3 eye, Vector3 p, Hackable h, Hackable exclude)
+        {
+            Vector3 d = p - eye;
+            float dist = d.magnitude;
+            if (dist < 0.01f) return false;
+            int n = Physics.RaycastNonAlloc(eye, d / dist, _hits, dist - 0.05f, Layers.World, QueryTriggerInteraction.Ignore);
+            for (int i = 0; i < n; i++)
+            {
+                var t = _hits[i].collider.transform;
+                if (t.IsChildOf(h.transform)) continue;
+                if (exclude != null && t.IsChildOf(exclude.transform)) continue;
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>Hovered device: the marker under the cursor, else the device the cursor is on.</summary>
+        void UpdateHover(bool canHover, Hackable exclude)
         {
             Hackable found = null;
-            if (ray.HasValue)
+            if (canHover)
             {
-                int n = Physics.RaycastNonAlloc(ray.Value, _hits, 400f, Layers.World, QueryTriggerInteraction.Ignore);
-                float best = float.MaxValue;
-                RaycastHit? nearest = null;
-                for (int i = 0; i < n; i++)
+                Vector2 m = Inp.MousePosition;
+                float r = markerRadius * Screen.height / 1080f;
+                float best = r * r;
+                for (int i = 0; i < Markers.Count; i++)
                 {
-                    var h = _hits[i];
-                    if (exclude != null && h.collider.transform.IsChildOf(exclude.transform)) continue;
-                    if (h.distance < best) { best = h.distance; nearest = h; }
+                    float d2 = (MarkerScreen[i] - m).sqrMagnitude;
+                    if (d2 <= best) { best = d2; found = Markers[i]; }
                 }
-                if (nearest.HasValue) found = nearest.Value.collider.GetComponentInParent<Hackable>();
+                if (found == null)
+                {
+                    var ray = _cam.ScreenPointToRay(m);
+                    int n = Physics.RaycastNonAlloc(ray, _hits, 400f, Layers.World, QueryTriggerInteraction.Ignore);
+                    float bestDist = float.MaxValue;
+                    RaycastHit? nearest = null;
+                    for (int i = 0; i < n; i++)
+                    {
+                        var h = _hits[i];
+                        if (exclude != null && h.collider.transform.IsChildOf(exclude.transform)) continue;
+                        if (h.distance < bestDist) { bestDist = h.distance; nearest = h; }
+                    }
+                    if (nearest.HasValue) found = nearest.Value.collider.GetComponentInParent<Hackable>();
+                    if (found == exclude) found = null;
+                }
             }
             SetHover(found);
         }

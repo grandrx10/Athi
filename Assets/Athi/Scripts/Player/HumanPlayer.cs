@@ -10,32 +10,32 @@ namespace Athi
     /// and this component streams the state; on the AI's machine the same component smooths the
     /// received state. HumanBody turns the state into a posed Gunbound "fellas" model.
     /// </summary>
-    public class HumanPlayer : MonoBehaviour
+    public class HumanPlayer : Biped
     {
         public const string Msg = "athi.hum";
         const float SendRate = 30f;
+        public const float MaxHealth = 100f;
+        /// <summary>How far the hips sink when fully crouched.</summary>
+        public const float CrouchDrop = 0.5f;
 
-        // ---- shared state (written by the motor locally, by the network remotely) ----
-        public HumanMode Mode;
-        public float BodyYaw, ViewYaw, ViewPitch;
-        public Vector3 Velocity;
-        /// <summary>Out of the wall / block face the hands are on (hang, climb, push).</summary>
-        public Vector3 WallNormal = Vector3.back;
-        public Vector3 HandL, HandR;
-        /// <summary>0 = free hands, 1 = hands on HandL/HandR.</summary>
-        public float HandWeight;
+        // the pose state (Mode, yaws, hands, crouch...) lives in Biped: written by the motor locally, by the network remotely
+
+        /// <summary>Hit points (the human's machine decides hits; the partner sees the streamed value).</summary>
+        public float Health = MaxHealth;
+        /// <summary>1 right after taking a hit, fading to 0 (HUD flash).</summary>
+        public float HurtFlash { get; private set; }
 
         public bool IsAuthority { get; private set; }
         public HumanMotor Motor { get; private set; }
-        public HumanBody Body { get; private set; }
 
-        public Quaternion ViewRotation => Quaternion.Euler(ViewPitch, ViewYaw, 0);
-        public Vector3 EyePosition => Body != null ? Body.EyePosition : transform.position + Vector3.up * 0.86f;
-        public Vector3 HeadCenter => transform.position + Vector3.up * 0.7f;
+        public Vector3 HeadCenter => transform.position + Vector3.up * (0.7f - CrouchDrop * Crouch);
+        /// <summary>Points guards try to see / shoot at: head, chest, hips.</summary>
+        public Vector3 ChestCenter => transform.position + Vector3.up * (0.35f - CrouchDrop * Crouch);
+        public Vector3 HipCenter => transform.position + Vector3.up * (0.0f - CrouchDrop * Crouch * 0.7f);
 
         // remote smoothing targets
         Vector3 _netPos;
-        float _netBodyYaw, _netViewYaw, _netPitch, _netHandW;
+        float _netBodyYaw, _netViewYaw, _netPitch, _netHandW, _netCrouch;
         Vector3 _netHandL, _netHandR;
         bool _hasNet;
         float _sendTimer;
@@ -61,6 +61,9 @@ namespace Athi
             p.IsAuthority = authority;
             p.BodyYaw = p.ViewYaw = yaw;
             p.ViewPitch = 0f;
+            p.Health = MaxHealth;
+            p.Crouch = 0f;
+            p.Hands = HandPose.Free;
             p._netPos = position;
 
             var motor = go.GetComponent<HumanMotor>();
@@ -135,6 +138,7 @@ namespace Athi
 
         void Update()
         {
+            HurtFlash = Mathf.MoveTowards(HurtFlash, 0f, Time.deltaTime * 2.5f);
             if (IsAuthority)
             {
                 if (Net.Online)
@@ -163,11 +167,33 @@ namespace Athi
             HandL = Vector3.Lerp(HandL, _netHandL, k);
             HandR = Vector3.Lerp(HandR, _netHandR, k);
             HandWeight = Mathf.Lerp(HandWeight, _netHandW, k);
+            Crouch = Mathf.Lerp(Crouch, _netCrouch, k);
+            ThrowT = Mathf.MoveTowards(ThrowT, 0f, Time.deltaTime / 0.35f);
+        }
+
+        /// <summary>Human's machine only: a guard's bullet hit us.</summary>
+        public void TakeDamage(float amount)
+        {
+            if (!IsAuthority || Health <= 0f) return;
+            Health = Mathf.Max(0f, Health - amount);
+            HurtFlash = 1f;
+            if (Health <= 0f) Die();
+        }
+
+        void Die()
+        {
+            // back to the start with full health; the guards forget about you and return to their posts
+            ColaCan.DropHeld();
+            var sp = SpawnPoint.Find();
+            if (Motor != null) Motor.Teleport(sp.position, sp.eulerAngles.y);
+            Health = MaxHealth;
+            Guard.ResetAll();
+            ScreenFx.Burst(0.6f);
         }
 
         void Send()
         {
-            using var w = Net.Writer(96);
+            using var w = Net.Writer(128);
             w.WriteValueSafe(transform.position);
             w.WriteValueSafe(Velocity);
             w.WriteValueSafe(BodyYaw);
@@ -178,6 +204,10 @@ namespace Athi
             w.WriteValueSafe(HandL);
             w.WriteValueSafe(HandR);
             w.WriteValueSafe(HandWeight);
+            w.WriteValueSafe(Crouch);
+            w.WriteValueSafe((byte)Hands);
+            w.WriteValueSafe(ThrowT);
+            w.WriteValueSafe(Health);
             Net.Send(Msg, w, reliable: false);
         }
 
@@ -194,6 +224,15 @@ namespace Athi
             r.ReadValueSafe(out Vector3 hl);
             r.ReadValueSafe(out Vector3 hr);
             r.ReadValueSafe(out float hw);
+            r.ReadValueSafe(out float crouch);
+            r.ReadValueSafe(out byte hands);
+            r.ReadValueSafe(out float throwT);
+            r.ReadValueSafe(out float health);
+            _netCrouch = crouch;
+            Hands = (HandPose)hands;
+            if (throwT > ThrowT + 0.2f) ThrowT = throwT; // a new throw started
+            if (health < Health - 0.5f) HurtFlash = 1f;
+            Health = health;
             _netPos = pos;
             Velocity = vel;
             _netBodyYaw = bodyYaw;

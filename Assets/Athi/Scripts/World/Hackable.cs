@@ -1,14 +1,17 @@
 using System.Collections.Generic;
+using Unity.Netcode;
 using UnityEngine;
 
 namespace Athi
 {
     /// <summary>
-    /// Base for anything the AI can hack. The AI hovers it (red glow), clicks, zooms over and takes control.
-    /// Subclasses decide what "control" means (a camera: look through it).
+    /// Base for anything the AI can hack. The AI hovers it (red glow, or its on-screen marker), clicks, and either
+    /// zooms over and takes control (Possessable: a camera you look through) or triggers it from where it is
+    /// (a vending machine spitting out cans).
     /// </summary>
     public abstract class Hackable : MonoBehaviour
     {
+        public const string ActivateMsg = "athi.hak";
         public static readonly List<Hackable> All = new();
         static readonly int HackGlowId = Shader.PropertyToID("_HackGlow");
 
@@ -24,6 +27,53 @@ namespace Athi
         public virtual void SetControlState(float a, float b) { }
         public virtual void GetControlState(out float a, out float b) { a = b = 0; }
         public virtual float ViewFov => 70f;
+
+        /// <summary>True: the AI moves into it. False: clicking it just triggers Activate().</summary>
+        public virtual bool Possessable => true;
+        /// <summary>Icon on the AI's marker.</summary>
+        public virtual Sprite Icon => Icons.CameraIcon;
+        /// <summary>Where the AI's on-screen marker sits.</summary>
+        public virtual Vector3 MarkerPoint => ViewPoint.position;
+        /// <summary>Can it be hacked right now (not empty / cooling down)?</summary>
+        public virtual bool Available => true;
+        /// <summary>1 = just used, 0 = ready (drawn on the marker ring).</summary>
+        public virtual float Cooldown01 => 0f;
+        /// <summary>Non-possessable devices: do the thing. Runs on the human's machine (it simulates the world).</summary>
+        public virtual void Activate() { }
+
+        /// <summary>From the AI: trigger this device here or on the human's machine.</summary>
+        public void RequestActivate()
+        {
+            if (Game.I == null || Game.I.HumanAuthority) { Activate(); return; }
+            using var w = Net.Writer(8);
+            w.WriteValueSafe(Id);
+            Net.Send(ActivateMsg, w);
+        }
+
+        public static void ReceiveActivate(FastBufferReader r)
+        {
+            r.ReadValueSafe(out int id);
+            if (Game.I != null && !Game.I.HumanAuthority) return;
+            Find(id)?.Activate();
+        }
+
+        /// <summary>World bounds of everything drawn for this device.</summary>
+        public Bounds RenderBounds()
+        {
+            CacheRenderers();
+            bool any = false;
+            var b = new Bounds(transform.position, Vector3.zero);
+            foreach (var r in _renderers)
+            {
+                if (r == null || r is ParticleSystemRenderer) continue;
+                if (!any) { b = r.bounds; any = true; }
+                else b.Encapsulate(r.bounds);
+            }
+            return b;
+        }
+
+        /// <summary>A quick glow pulse (it fades back by itself).</summary>
+        public void Flash() => _glow = 1.6f;
 
         Renderer[] _renderers;
         MaterialPropertyBlock _mpb;

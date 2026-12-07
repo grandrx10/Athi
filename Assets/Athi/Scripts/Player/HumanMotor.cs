@@ -5,10 +5,12 @@ namespace Athi
 {
     /// <summary>
     /// First-person movement for the human (runs only on the human's machine).
-    ///   Walk: WASD, Shift sprint, Space jump.
-    ///   Ledges: jump at a block edge to grab it automatically. While hanging: A/D shimmy along the edge,
-    ///           W pull up, S drop, Space launch the way you're looking. The camera can turn a full 360.
+    ///   Walk: WASD, Shift sprint, Space jump, C / Ctrl (hold) crouch.
+    ///   Ledges: jump at a block edge to grab it automatically (or Space when one is in reach from the ground).
+    ///           While hanging: A/D shimmy along the edge (hand over hand), W pull up, S drop, Space launch the
+    ///           way you're looking. The camera can turn a full 360.
     ///   Push: E on a Pushable block to grab it, W pushes it forward, E again lets go.
+    ///   Cola: E picks up a can, left click throws it (guards come to look where it lands), E drops it.
     /// </summary>
     [DefaultExecutionOrder(-10)]
     [RequireComponent(typeof(CharacterController))]
@@ -17,6 +19,9 @@ namespace Athi
         [Header("Walk")]
         public float walkSpeed = 4.5f;
         public float sprintSpeed = 7f;
+        public float crouchSpeed = 2.2f;
+        [Tooltip("Capsule height while crouched (standing is 1.95).")]
+        public float crouchHeight = 1.45f;
         public float groundAccel = 45f;
         public float airAccel = 12f;
         [Tooltip("Jump height = jumpSpeed² / (2 × gravity): 8.2 → about 1.7 m.")]
@@ -39,10 +44,17 @@ namespace Athi
         public float pushSpeed = 1.7f;
         public float pushReach = 1.8f;
 
+        [Header("Cola")]
+        public float pickupReach = 2.3f;
+        public float throwSpeed = 15f;
+
         public bool InputEnabled = true;
         public HumanMode Mode => _mode;
         /// <summary>A pushable block in reach under the crosshair (for the HUD).</summary>
         public Pushable PushCandidate { get; private set; }
+        /// <summary>A cola can E would pick up (for the HUD).</summary>
+        public ColaCan CanCandidate { get; private set; }
+        public bool Crouched => _crouch;
         /// <summary>A ledge is in reach: press Space to grab it at GrabPoint (for the HUD marker).</summary>
         public bool CanGrab { get; private set; }
         public Vector3 GrabPoint { get; private set; }
@@ -62,6 +74,14 @@ namespace Athi
         // climb
         Vector3 _climbFrom, _climbTo, _climbHandL, _climbHandR;
         float _climbT;
+
+        // ledge hands (hand over hand while shimmying)
+        Vector3 _plantL, _plantR, _stepFromL, _stepFromR;
+        float _stepL = -1f, _stepR = -1f; // -1 = planted, else 0..1 progress
+
+        // crouch
+        bool _crouch;
+        float _crouchW;
 
         // push
         Pushable _block;
@@ -89,6 +109,8 @@ namespace Athi
             _yaw = _bodyYaw = yaw;
             _pitch = 0;
             _mode = HumanMode.Ground;
+            SetCrouch(false);
+            _crouchW = 0f;
         }
 
         void Update()
@@ -112,19 +134,29 @@ namespace Athi
             bool sPress = input && Inp.Down(Key.S);
             bool sHeld = input && Inp.Held(Key.S);
             bool sprint = input && Inp.Held(Key.LeftShift);
+            bool crouchHeld = input && (Inp.Held(Key.C) || Inp.Held(Key.LeftCtrl));
+            bool throwPress = input && Cursor.lockState == CursorLockMode.Locked && Inp.LeftDown;
 
             _p.HandWeight = 0f;
             CanGrab = false;
+            CanCandidate = null;
             switch (_mode)
             {
                 case HumanMode.Ground:
-                case HumanMode.Air: UpdateWalk(dt, mv, jump, sprint, ePress, sHeld); break;
+                case HumanMode.Air: UpdateWalk(dt, mv, jump, sprint, ePress, crouchHeld, throwPress); break;
                 case HumanMode.Hang: UpdateHang(dt, mv, jump, wPress, sPress); break;
                 case HumanMode.Climb: UpdateClimb(dt); break;
                 case HumanMode.Push: UpdatePush(dt, wHeld, ePress, jump); break;
             }
 
-            PushCandidate = _mode == HumanMode.Ground && input ? FindPushable(out _) : null;
+            PushCandidate = _mode == HumanMode.Ground && input && CanCandidate == null && ColaCan.Held == null ? FindPushable(out _) : null;
+
+            // anything but walking needs both hands: let go of the can
+            if (_mode != HumanMode.Ground && _mode != HumanMode.Air && ColaCan.Held != null) ColaCan.DropHeld();
+            _crouchW = Mathf.MoveTowards(_crouchW, _crouch ? 1f : 0f, dt * 7f);
+            _p.Crouch = Smooth(_crouchW);
+            _p.Hands = ColaCan.Held != null ? HandPose.Carry : HandPose.Free;
+            _p.ThrowT = Mathf.MoveTowards(_p.ThrowT, 0f, dt / 0.35f);
 
             // fell out of the world
             if (transform.position.y < -40f)
@@ -143,25 +175,55 @@ namespace Athi
 
         // ------------------------------------------------------------------ walking
 
-        void UpdateWalk(float dt, Vector2 mv, bool jump, bool sprint, bool ePress, bool sHeld)
+        void UpdateWalk(float dt, Vector2 mv, bool jump, bool sprint, bool ePress, bool crouchHeld, bool throwPress)
         {
             _bodyYaw = _yaw;
+            bool grounded = _cc.isGrounded;
 
-            // ledges are grabbed by hand: Space while one is in reach (the HUD marks it)
+            // ---- crouch (hold). Standing back up needs headroom; jumping stands you up first ----
+            if (crouchHeld && grounded && !_crouch) SetCrouch(true);
+            else if (_crouch && (!crouchHeld || jump) && CanStand()) SetCrouch(false);
+            if (_crouch) jump = false;
+
+            // ---- ledges: grabbed automatically when you jump / fall at one, or with Space from the ground ----
             _regrab -= dt;
             Vector3 grabEdge = default, grabN = default;
-            CanGrab = _regrab <= 0f && FindGrab(out grabEdge, out grabN);
-            GrabPoint = CanGrab ? grabEdge : default;
-            if (CanGrab && jump)
+            CanGrab = !_crouch && _regrab <= 0f && FindGrab(out grabEdge, out grabN);
+            GrabPoint = CanGrab && grounded ? grabEdge : default;
+            if (CanGrab && (jump || !grounded))
             {
                 CanGrab = false;
                 EnterHang(grabEdge, grabN);
                 return;
             }
+            if (!grounded) CanGrab = false; // the HUD marker is only for "press Space"
 
-            bool grounded = _cc.isGrounded;
+            // ---- cola: E picks up / drops, left click throws ----
+            var held = ColaCan.Held;
+            if (held != null)
+            {
+                if (throwPress)
+                {
+                    Vector3 aim = Quaternion.Euler(_pitch - 4f, _yaw, 0) * Vector3.forward;
+                    ColaCan.ThrowHeld(aim * throwSpeed + Vector3.up * 1.5f + Flat(_vel) * 0.5f);
+                    _p.ThrowT = 1f;
+                }
+                else if (ePress) ColaCan.DropHeld();
+                ePress = false;
+            }
+            else
+            {
+                CanCandidate = ColaCan.FindCandidate(_p.EyePosition, Quaternion.Euler(_pitch, _yaw, 0) * Vector3.forward, pickupReach);
+                if (CanCandidate != null && ePress)
+                {
+                    CanCandidate.PickUp(_p);
+                    CanCandidate = null;
+                    ePress = false;
+                }
+            }
+
             Vector3 wish = Quaternion.Euler(0, _yaw, 0) * new Vector3(mv.x, 0, mv.y);
-            float speed = sprint ? sprintSpeed : walkSpeed;
+            float speed = _crouch ? crouchSpeed : sprint ? sprintSpeed : walkSpeed;
             Vector3 hv = new(_vel.x, 0, _vel.z);
 
             if (grounded || mv != Vector2.zero)
@@ -192,6 +254,20 @@ namespace Athi
 
             if (_mode == HumanMode.Ground && ePress) TryStartPush();
         }
+
+        // ------------------------------------------------------------------ crouch
+
+        const float StandHeight = 1.95f;
+
+        void SetCrouch(bool on)
+        {
+            _crouch = on;
+            float h = on ? crouchHeight : StandHeight;
+            _cc.height = h;
+            _cc.center = new Vector3(0, -FeetBelowHips + h * 0.5f, 0); // feet stay put, the top comes down
+        }
+
+        bool CanStand() => !CapsuleBlocked(transform.position, _cc.radius - 0.02f);
 
         // ------------------------------------------------------------------ ledges
 
@@ -250,6 +326,14 @@ namespace Athi
             _snapFrom = transform.position;
             _snap = 0f;
             _bodyYaw = Yaw(-n);
+            _shimmyVel = 0f;
+            if (_crouch) SetCrouch(false);
+            // hands slap onto the lip where they'll hang
+            Vector3 right = Vector3.Cross(Vector3.up, -n);
+            Vector3 c = LedgeHandCenter(edge, n);
+            _plantL = c - right * HandSpread;
+            _plantR = c + right * HandSpread;
+            _stepL = _stepR = -1f;
         }
 
         void UpdateHang(float dt, Vector2 mv, bool jump, bool wPress, bool sPress)
@@ -266,18 +350,68 @@ namespace Athi
             _bodyYaw = Mathf.MoveTowardsAngle(_bodyYaw, Yaw(-_n), 720f * dt);
             _vel = right * _shimmyVel;
 
-            SetLedgeHands(_edge, _n, right);
+            SetLedgeHands(dt, _edge, _n, right);
 
             if (jump) Launch();
             else if (sPress) Drop();
             else if (wPress && _snap >= 1f) TryClimb();
         }
 
-        void SetLedgeHands(Vector3 edge, Vector3 n, Vector3 right)
+        const float HandSpread = 0.22f;
+        const float HandStepTime = 0.17f;
+
+        static Vector3 LedgeHandCenter(Vector3 edge, Vector3 n) => edge - n * 0.05f + Vector3.up * 0.02f;
+
+        /// <summary>
+        /// Hands stay planted on the lip while the body slides under them; when one falls too far behind
+        /// (or gets too far ahead) it lifts and reaches to its new spot, the leading hand first, one at a time.
+        /// </summary>
+        void SetLedgeHands(float dt, Vector3 edge, Vector3 n, Vector3 right)
         {
-            Vector3 c = edge - n * 0.05f + Vector3.up * 0.02f;
-            _p.HandL = c - right * 0.22f;
-            _p.HandR = c + right * 0.22f;
+            Vector3 c = LedgeHandCenter(edge, n);
+            Vector3 homeL = c - right * HandSpread, homeR = c + right * HandSpread;
+            float dir = Mathf.Abs(_shimmyVel) > 0.05f ? Mathf.Sign(_shimmyVel) : 0f;
+            float limit = dir != 0f ? 0.13f : 0.035f;
+
+            // the hand on the side we're moving toward goes first
+            bool rightFirst = dir >= 0f;
+            for (int pass = 0; pass < 2; pass++)
+            {
+                bool isRight = (pass == 0) == rightFirst;
+                ref Vector3 plant = ref (isRight ? ref _plantR : ref _plantL);
+                ref float step = ref (isRight ? ref _stepR : ref _stepL);
+                ref Vector3 from = ref (isRight ? ref _stepFromR : ref _stepFromL);
+                float otherStep = isRight ? _stepL : _stepR;
+                Vector3 home = isRight ? homeR : homeL;
+
+                if (step < 0f)
+                {
+                    Vector3 off = plant - home;
+                    float along = Vector3.Dot(off, right);
+                    bool lost = (off - right * along).sqrMagnitude > 0.04f; // edge turned a corner / changed height
+                    if ((Mathf.Abs(along) > limit || lost) && otherStep < 0f)
+                    {
+                        step = 0f;
+                        from = plant;
+                    }
+                }
+                if (step >= 0f)
+                {
+                    step = Mathf.Min(1f, step + dt / HandStepTime);
+                    // reach a little past home in the direction of travel, so the next step comes later
+                    Vector3 goal = home + right * (dir * 0.07f);
+                    float u = Smooth(step);
+                    float arc = Mathf.Sin(step * Mathf.PI);
+                    plant = Vector3.Lerp(from, goal, u) + Vector3.up * (arc * 0.07f) + n * (arc * 0.05f);
+                    if (step >= 1f)
+                    {
+                        plant = goal;
+                        step = -1f;
+                    }
+                }
+            }
+            _p.HandL = _plantL;
+            _p.HandR = _plantR;
             _p.HandWeight = 1f;
         }
 
@@ -392,6 +526,11 @@ namespace Athi
         {
             var pb = FindPushable(out var hit);
             if (pb == null || !pb.GetFace(hit.normal, out var n, out var center, out float halfWidth, out _, out _)) return;
+            if (_crouch)
+            {
+                if (!CanStand()) return;
+                SetCrouch(false);
+            }
             _block = pb;
             _faceN = n;
             Vector3 t = Vector3.Cross(Vector3.up, -n);

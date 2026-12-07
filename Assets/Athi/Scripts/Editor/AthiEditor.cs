@@ -23,8 +23,12 @@ namespace Athi.EditorTools
 
         static AthiEditor()
         {
+            Guard.GizmoSightAll = EditorPrefs.GetBool(SightPref, true);
+            Guard.GizmoHearingAll = EditorPrefs.GetBool(HearingPref, true);
             EditorApplication.delayCall += () =>
             {
+                Menu.SetChecked(SightMenu, Guard.GizmoSightAll);
+                Menu.SetChecked(HearingMenu, Guard.GizmoHearingAll);
                 InstallRendererFeatures(false);
                 if (!File.Exists(PlayerPrefabPath)) CreatePlayerPrefab();
                 else UpgradePlayerPrefab();
@@ -312,6 +316,73 @@ namespace Athi.EditorTools
             Selection.activeGameObject = go;
             EditorSceneManager.MarkSceneDirty(go.scene);
         }
+
+        // ------------------------------------------------------------------ guards & vending machines
+
+        [MenuItem("Athi/Add Guard")]
+        static void AddGuard()
+        {
+            var go = new GameObject("Guard");
+            Place(go.transform, 0.97f); // the guard's root is at the hips, like the player's
+            var sv = SceneView.lastActiveSceneView;
+            if (sv != null)
+            {
+                // face away from the scene camera
+                Vector3 f = sv.rotation * Vector3.forward;
+                f.y = 0;
+                if (f.sqrMagnitude > 0.01f) go.transform.rotation = Quaternion.LookRotation(f.normalized);
+            }
+            go.AddComponent<Guard>();
+            var lvl = Object.FindAnyObjectByType<AthiLevel>();
+            if (lvl != null) go.transform.SetParent(lvl.transform, true);
+            Undo.RegisterCreatedObjectUndo(go, "Add Guard");
+            Selection.activeGameObject = go;
+            EditorSceneManager.MarkSceneDirty(go.scene);
+        }
+
+        const string SightMenu = "Athi/Guards/Show Sight Range";
+        const string HearingMenu = "Athi/Guards/Show Hearing Range";
+        const string SightPref = "Athi.GuardSightGizmo";
+        const string HearingPref = "Athi.GuardHearingGizmo";
+
+        [MenuItem(SightMenu)]
+        static void ToggleSightGizmo()
+        {
+            Guard.GizmoSightAll = !Guard.GizmoSightAll;
+            EditorPrefs.SetBool(SightPref, Guard.GizmoSightAll);
+            Menu.SetChecked(SightMenu, Guard.GizmoSightAll);
+            SceneView.RepaintAll();
+        }
+
+        [MenuItem(HearingMenu)]
+        static void ToggleHearingGizmo()
+        {
+            Guard.GizmoHearingAll = !Guard.GizmoHearingAll;
+            EditorPrefs.SetBool(HearingPref, Guard.GizmoHearingAll);
+            Menu.SetChecked(HearingMenu, Guard.GizmoHearingAll);
+            SceneView.RepaintAll();
+        }
+
+        [MenuItem("Athi/Make Selected Vending Machine")]
+        static void MakeVending()
+        {
+            var cola = GameObject.Find("Cola");
+            int n = 0;
+            foreach (var go in Selection.gameObjects)
+            {
+                if (go.GetComponent<VendingMachine>() != null) continue;
+                var vm = Undo.AddComponent<VendingMachine>(go);
+                if (cola != null && !cola.transform.IsChildOf(go.transform)) vm.colaModel = cola;
+                // the AI hovers it through its colliders: make sure every part has one
+                foreach (var mf in go.GetComponentsInChildren<MeshFilter>(true))
+                    if (mf.GetComponent<Collider>() == null) Undo.AddComponent<MeshCollider>(mf.gameObject);
+                n++;
+            }
+            Debug.Log($"[Athi] {n} vending machine(s) set up." + (cola != null ? " Cans use the scene's \"Cola\" model." : ""));
+        }
+
+        [MenuItem("Athi/Make Selected Vending Machine", true)]
+        static bool MakeVendingValid() => Selection.gameObjects.Length > 0;
 
         [MenuItem("Athi/Add Spawn Point")]
         static void AddSpawn()

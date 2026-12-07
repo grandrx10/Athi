@@ -8,7 +8,8 @@ namespace Athi
     ///   • Coral wall (2.5 m): Space to grab (jump first if it is high), shimmy to the corner, W to pull up.
     ///   • Lavender wall (4.6 m): too high to jump. Push a yellow crate (E, W, E) against it, climb the crate, then the wall.
     ///   • Peach wall + blue tower: hang on the peach wall, look back and up at the tower, Space to launch over and grab it.
-    ///   • Four hackable security cameras for the AI.
+    ///   • Four hackable security cameras and a vending machine for the AI.
+    ///   • Two guards: one watching the crates, one by the tower.
     /// </summary>
     public static class TestLevel
     {
@@ -64,7 +65,31 @@ namespace Athi
             Cam(t, "Camera Pole", new Vector3(-14.78f, 3.5f, -6f), Quaternion.LookRotation(Vector3.right));
             Cam(t, "Camera Launch", new Vector3(-1f, 2.1f, 21.22f), Quaternion.LookRotation(Vector3.forward));
 
+            // ---- vending machine (cans come out of the glass side) ----
+            var vm = new GameObject("Vending Machine");
+            vm.transform.SetParent(t, false);
+            vm.transform.localPosition = new Vector3(8f, 0f, -3.5f);
+            vm.transform.localRotation = Quaternion.LookRotation(Vector3.left);
+            var vmBody = Block(vm.transform, "Body", new Vector3(0, 1f, 0), new Vector3(1.1f, 2f, 0.8f), new Color(0.86f, 0.2f, 0.24f));
+            vmBody.transform.localRotation = Quaternion.identity;
+            var glass = Block(vm.transform, "Glass", new Vector3(-0.15f, 1.25f, 0.41f), new Vector3(0.65f, 1.1f, 0.04f), new Color(0.6f, 0.82f, 0.95f));
+            Object.DestroyImmediate(glass.GetComponent<Collider>());
+            Block(vm.transform, "Flap", new Vector3(-0.15f, 0.4f, 0.41f), new Vector3(0.6f, 0.2f, 0.04f), new Color(0.15f, 0.15f, 0.18f));
+            vm.AddComponent<VendingMachine>();
+
+            // ---- guards (blue axis = the way they look) ----
+            GuardAt(t, "Guard Crates", new Vector3(10f, 0.97f, 5f), Quaternion.LookRotation(new Vector3(-1f, 0, -0.6f)));
+            GuardAt(t, "Guard Tower", new Vector3(3f, 0.97f, 13f), Quaternion.LookRotation(Vector3.left));
+
             return root;
+        }
+
+        static void GuardAt(Transform parent, string name, Vector3 pos, Quaternion rot)
+        {
+            var go = new GameObject(name);
+            go.transform.SetParent(parent, false);
+            go.transform.SetPositionAndRotation(pos, rot);
+            go.AddComponent<Guard>();
         }
 
         static GameObject Block(Transform parent, string name, Vector3 pos, Vector3 size, Color color)

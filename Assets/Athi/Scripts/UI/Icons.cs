@@ -77,6 +77,35 @@ namespace Athi
             return Mathf.Min(Mathf.Min(ledge, arrow), Mathf.Min(hookL, hookR));
         });
 
+        /// <summary>Security camera: a box body with a lens and a little mount.</summary>
+        public static Sprite CameraIcon => Get("camera", 128, p =>
+        {
+            float body = Box(p, new Vector2(-0.12f, 0.05f), new Vector2(0.5f, 0.3f), 0.1f);
+            float lens = Triangle(p, new Vector2(0.3f, 0.05f), new Vector2(0.75f, 0.32f), new Vector2(0.75f, -0.22f));
+            float mount = Segment(p, new Vector2(-0.3f, -0.25f), new Vector2(-0.3f, -0.7f)) - 0.08f;
+            float plate = Segment(p, new Vector2(-0.6f, -0.72f), new Vector2(0.0f, -0.72f)) - 0.07f;
+            float dot = Circle(p, new Vector2(-0.38f, 0.15f), 0.08f);
+            return Mathf.Max(Mathf.Min(Mathf.Min(body, lens), Mathf.Min(mount, plate)), -dot);
+        });
+
+        /// <summary>A soda can with a band around it.</summary>
+        public static Sprite Soda => Get("soda", 128, p =>
+        {
+            float can = Box(p, new Vector2(0, -0.02f), new Vector2(0.4f, 0.68f), 0.14f);
+            float top = Segment(p, new Vector2(-0.22f, 0.78f), new Vector2(0.22f, 0.78f)) - 0.06f;
+            float cut = Box(p, new Vector2(0, 0.02f), new Vector2(0.5f, 0.07f), 0f); // a stripe across the label
+            return Mathf.Max(Mathf.Min(can, top), -cut);
+        });
+
+        /// <summary>A thick ring (health meter).</summary>
+        public static Sprite ThickRing => Get("thickring", 256, p => Mathf.Abs(Circle(p, Vector2.zero, 0.82f)) - 0.13f);
+
+        /// <summary>A soft filled disc (marker backdrop).</summary>
+        public static Sprite Disc => Get("disc", 128, p => Circle(p, Vector2.zero, 0.92f));
+
+        /// <summary>Soft edge darkening for the hurt flash (transparent middle).</summary>
+        public static Sprite Vignette => Get("vignette", 128, p => (0.5f - Mathf.Clamp01((p.magnitude - 0.55f) / 0.75f)) / 64f);
+
         /// <summary>Four corner brackets (hack cursor / target).</summary>
         public static Sprite Brackets => Get("brackets", 64, BracketsSdf);
 

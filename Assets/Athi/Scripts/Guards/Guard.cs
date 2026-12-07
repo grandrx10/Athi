@@ -1,0 +1,632 @@
+using System.Collections.Generic;
+using Unity.Netcode;
+using UnityEngine;
+using UnityEngine.AI;
+
+namespace Athi
+{
+    /// <summary>
+    /// A guard. Put this on an empty object where the guard should stand (Athi > Add Guard); its blue axis is
+    /// the way they face. At Play it builds the same model as the player in its own colour, holding a gun.
+    ///
+    ///   Idle:        stands at its post and watches a cone in front of it (viewRange / viewAngle).
+    ///   Spotting:    seeing the human for alertTime (0.3 s) alerts it.
+    ///   Alerted:     while it can see the human it aims (aimTime, 0.3 s) and fires (500 RPM, 40 damage,
+    ///                80% hit chance at 5 m or closer falling linearly to 30% at 30 m). When it loses sight it
+    ///                walks to where it last saw them, looks around, then gives up and returns to its post.
+    ///   Investigate: a noise (vending machine, a landing can) within hearingRange, or one it can see, makes it
+    ///                walk over, look around, and walk back.
+    ///
+    /// Guards are simulated on the human's machine (NavMesh built at match start) and streamed to the AI's.
+    /// </summary>
+    [DefaultExecutionOrder(150)] // LateUpdate after HumanBody, so the gun sits in the posed hand
+    public class Guard : Biped
+    {
+        public const string Msg = "athi.grd";
+        public static readonly List<Guard> All = new();
+
+        public enum State : byte { Idle, Investigate, Alerted, Search, Return }
+
+        [Header("Look")]
+        public Color color = new(0.32f, 0.38f, 0.62f);
+
+        [Header("Sight")]
+        public float viewRange = 30f;
+        [Tooltip("Width of the view cone in front of the guard, in degrees.")]
+        public float viewAngle = 120f;
+        [Tooltip("Seconds the human has to be in sight before the guard is alerted.")]
+        public float alertTime = 0.3f;
+
+        [Header("Hearing")]
+        [Tooltip("Noises this close are investigated even through walls.")]
+        public float hearingRange = 15f;
+
+        [Header("Gun")]
+        [Tooltip("Seconds to aim after (re)acquiring the human, before firing.")]
+        public float aimTime = 0.3f;
+        public float roundsPerMinute = 500f;
+        public float damage = 40f;
+        public float nearRange = 5f;
+        [Range(0, 1)] public float nearHitChance = 0.8f;
+        public float farRange = 30f;
+        [Range(0, 1)] public float farHitChance = 0.3f;
+
+        [Header("Movement")]
+        public float walkSpeed = 4.5f;
+        [Tooltip("How long the guard looks around after reaching a noise / where it last saw you.")]
+        public float searchTime = 4f;
+
+        [Header("Gizmos")]
+        public bool showSightGizmo = true;
+        public bool showHearingGizmo = true;
+
+        public int Id { get; set; }
+        public State Current => _state;
+
+        const float FeetBelowHips = 0.945f;
+
+        Vector3 _postPos;
+        float _postYaw;
+        bool _built;
+        NavMeshAgent _agent;
+        Transform _gun;
+
+        State _state;
+        float _spot, _aim, _fireCd, _stateTime, _searchBaseYaw;
+        bool _seeing;
+        Vector3 _lastSeen, _goal, _destSet = NoDest;
+        static readonly Vector3 NoDest = new(float.MaxValue, 0, 0);
+
+        // remote smoothing
+        Vector3 _netPos;
+        float _netBodyYaw, _netViewYaw, _netPitch;
+        bool _hasNet;
+
+        static bool Authority => Game.I == null || Game.I.HumanAuthority;
+
+        // ------------------------------------------------------------------ setup
+
+        void Awake()
+        {
+            if (!Application.isPlaying) return;
+            Build();
+        }
+
+        void OnEnable() { if (!All.Contains(this)) All.Add(this); }
+        void OnDisable() => All.Remove(this);
+
+        void Build()
+        {
+            if (_built) return;
+            _built = true;
+            Physics.SyncTransforms(); // the level may have been built this frame
+
+            // stand on the floor below where the guard was placed (the root is at the hips, like the player)
+            Vector3 pos = transform.position;
+            if (Physics.Raycast(pos + Vector3.up * 1.2f, Vector3.down, out var hit, 6f, Layers.World, QueryTriggerInteraction.Ignore))
+                pos = hit.point + Vector3.up * FeetBelowHips;
+            _postPos = pos;
+            _postYaw = transform.eulerAngles.y;
+            transform.SetPositionAndRotation(pos, Quaternion.Euler(0, _postYaw, 0));
+
+            // same model as the player (with your prefab's tweaks), in the guard's colour
+            Transform model = null;
+            var prefab = Resources.Load<GameObject>(HumanPlayer.PrefabResource);
+            GameObject src = prefab != null ? Instantiate(prefab) : null;
+            if (src == null)
+            {
+                var fellas = Resources.Load<GameObject>("Models/fellas");
+                src = HumanPlayer.BuildRig(fellas != null ? Instantiate(fellas) : null, null);
+            }
+            model = src.transform.Find("PlayerModel");
+            if (model != null)
+            {
+                model.SetParent(transform, false);
+                var mat = Palette.Toon(color);
+                foreach (var r in model.GetComponentsInChildren<Renderer>(true))
+                {
+                    var mats = r.sharedMaterials;
+                    for (int i = 0; i < mats.Length; i++) mats[i] = mat;
+                    r.sharedMaterials = mats;
+                }
+            }
+            DestroyImmediate(src);
+
+            var col = gameObject.AddComponent<CapsuleCollider>();
+            col.height = 1.95f;
+            col.radius = 0.32f;
+            col.center = new Vector3(0, -FeetBelowHips + 1.95f * 0.5f, 0);
+
+            // placeholder gun: a dark block (remodel later)
+            var gun = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            gun.name = "Gun";
+            Destroy(gun.GetComponent<Collider>());
+            gun.GetComponent<Renderer>().sharedMaterial = Palette.Toon(new Color(0.16f, 0.17f, 0.2f));
+            _gun = gun.transform;
+            _gun.SetParent(transform, false);
+            _gun.localScale = new Vector3(0.07f, 0.11f, 0.55f);
+
+            Layers.SetRecursive(gameObject, Layers.Player); // guards never block world queries (ledges, hacking, sight)
+
+            Hands = HandPose.Rifle;
+            Mode = HumanMode.Ground;
+            BodyYaw = ViewYaw = _postYaw;
+            Body = gameObject.AddComponent<HumanBody>();
+            Body.Init(model);
+            Body.SetFirstPerson(false);
+        }
+
+        /// <summary>Back to the post, calm. Called at match start, on death, and when the match ends.</summary>
+        public void ResetGuard()
+        {
+            Build();
+            _state = State.Idle;
+            _spot = _aim = _fireCd = _stateTime = 0f;
+            _seeing = false;
+            if (_agent != null && _agent.enabled)
+            {
+                if (_agent.isOnNavMesh) _agent.ResetPath();
+                _agent.Warp(_postPos);
+            }
+            _destSet = NoDest;
+            transform.position = _postPos;
+            BodyYaw = ViewYaw = _postYaw;
+            ViewPitch = 0f;
+            Velocity = Vector3.zero;
+            _netPos = _postPos;
+            _netBodyYaw = _netViewYaw = _postYaw;
+            _netPitch = 0f;
+            _hasNet = false;
+        }
+
+        void EnsureAgent(bool on)
+        {
+            if (on && _agent == null)
+            {
+                _agent = gameObject.AddComponent<NavMeshAgent>();
+                _agent.baseOffset = FeetBelowHips;
+                _agent.height = 1.95f;
+                _agent.radius = 0.35f;
+                _agent.acceleration = 24f;
+                _agent.angularSpeed = 0f;
+                _agent.updateRotation = false;
+                _agent.stoppingDistance = 0.3f;
+                _agent.autoBraking = true;
+                _agent.obstacleAvoidanceType = ObstacleAvoidanceType.LowQualityObstacleAvoidance;
+            }
+            if (_agent == null) return;
+            _agent.speed = walkSpeed;
+            _agent.enabled = on;
+            if (on) _agent.Warp(_postPos);
+        }
+
+        public static void ResetAll()
+        {
+            foreach (var g in All) g.ResetGuard();
+        }
+
+        /// <summary>Numbers guards identically on both machines and sends them back to their posts.</summary>
+        public static void PrepareAll(bool authority)
+        {
+            foreach (var g in All) g.Build();
+            All.Sort((a, b) => WorldIds.Compare(a._postPos, b._postPos));
+            for (int i = 0; i < All.Count; i++)
+            {
+                All[i].Id = i;
+                All[i].EnsureAgent(authority);
+                All[i].ResetGuard();
+            }
+        }
+
+        // ------------------------------------------------------------------ brain (human's machine)
+
+        void Update()
+        {
+            if (!_built) return;
+            float dt = Time.deltaTime;
+            var g = Game.I;
+            bool playing = g != null && g.Phase == Phase.Playing;
+            if (!playing) { Velocity = Vector3.zero; return; }
+            if (!Authority) { UpdateRemote(dt); return; }
+            if (g.Paused && g.Solo) { if (_agent != null && _agent.isOnNavMesh) _agent.isStopped = true; return; }
+            Think(dt, g.Human);
+        }
+
+        bool AgentReady => _agent != null && _agent.enabled && _agent.isOnNavMesh;
+
+        void Think(float dt, HumanPlayer human)
+        {
+            _stateTime += dt;
+            _seeing = CanSee(human, out Vector3 seenPoint);
+            if (_seeing) _lastSeen = human.transform.position + Vector3.down * 0.9f; // at their feet, on the floor
+
+            float lookYaw = BodyYaw, lookPitch = 0f;
+            bool move = false;
+
+            if (_state != State.Alerted)
+            {
+                if (_seeing)
+                {
+                    // spotted: stop and stare while it sinks in
+                    _spot += dt;
+                    LookAt(seenPoint, out lookYaw, out lookPitch);
+                    if (_spot >= alertTime)
+                    {
+                        Enter(State.Alerted);
+                        _aim = aimTime; // the alert delay doubles as the first aim
+                        _fireCd = 0f;
+                    }
+                }
+                else _spot = Mathf.Max(0f, _spot - dt);
+            }
+
+            switch (_state)
+            {
+                case State.Idle:
+                    if (!_seeing)
+                    {
+                        lookYaw = _postYaw;
+                        if (FlatDist(transform.position, _postPos) > 0.6f) Enter(State.Return);
+                    }
+                    break;
+
+                case State.Investigate:
+                    if (_seeing) break;
+                    move = true;
+                    lookYaw = MoveYaw(lookYaw);
+                    if (Arrived(_goal)) Enter(State.Search);
+                    break;
+
+                case State.Alerted:
+                    if (_seeing)
+                    {
+                        LookAt(seenPoint, out lookYaw, out lookPitch);
+                        _aim += dt;
+                        if (_aim >= aimTime && Mathf.Abs(Mathf.DeltaAngle(BodyYaw, lookYaw)) < 25f)
+                        {
+                            _fireCd -= dt;
+                            float interval = 60f / Mathf.Max(1f, roundsPerMinute);
+                            while (_fireCd <= 0f)
+                            {
+                                Fire(human);
+                                _fireCd += interval;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        // lost them: go to where they were last seen
+                        _aim = 0f;
+                        _fireCd = 0f;
+                        _goal = _lastSeen;
+                        move = true;
+                        lookYaw = MoveYaw(lookYaw);
+                        if (Arrived(_goal)) Enter(State.Search);
+                    }
+                    break;
+
+                case State.Search:
+                    if (_seeing) break;
+                    lookYaw = _searchBaseYaw + Mathf.Sin(_stateTime * 1.6f) * 75f;
+                    if (_stateTime >= searchTime) Enter(State.Return);
+                    break;
+
+                case State.Return:
+                    if (_seeing) break;
+                    _goal = _postPos;
+                    move = true;
+                    lookYaw = MoveYaw(lookYaw);
+                    if (Arrived(_postPos)) Enter(State.Idle);
+                    break;
+            }
+
+            // a sighting interrupts walking anywhere
+            if (_seeing) move = false;
+
+            if (AgentReady)
+            {
+                _agent.isStopped = !move;
+                if (move) Go(_goal);
+                Velocity = _agent.velocity;
+            }
+            else Velocity = Vector3.zero;
+
+            // turn: the head leads, the body follows
+            ViewYaw = Mathf.MoveTowardsAngle(ViewYaw, lookYaw, 540f * dt);
+            ViewPitch = Mathf.MoveTowards(ViewPitch, lookPitch, 240f * dt);
+            Vector3 flatVel = new(Velocity.x, 0, Velocity.z);
+            float bodyTarget = flatVel.sqrMagnitude > 0.3f && !_seeing ? Yaw(flatVel) : ViewYaw;
+            BodyYaw = Mathf.MoveTowardsAngle(BodyYaw, bodyTarget, 400f * dt);
+        }
+
+        void Go(Vector3 goal)
+        {
+            if (!AgentReady || (goal - _destSet).sqrMagnitude < 0.25f) return;
+            _destSet = goal;
+            _agent.SetDestination(goal);
+        }
+
+        void Enter(State s)
+        {
+            _state = s;
+            _stateTime = 0f;
+            if (s == State.Return) _goal = _postPos;
+            if (s == State.Investigate || s == State.Return) Go(_goal);
+            if (s == State.Search) _searchBaseYaw = ViewYaw;
+            if (s != State.Alerted) _aim = 0f;
+            if (s == State.Idle || s == State.Return) _spot = 0f;
+        }
+
+        float MoveYaw(float fallback)
+        {
+            Vector3 v = AgentReady ? _agent.desiredVelocity : Vector3.zero;
+            v.y = 0;
+            return v.sqrMagnitude > 0.2f ? Yaw(v) : fallback;
+        }
+
+        bool Arrived(Vector3 goal)
+        {
+            if (!AgentReady) return true;
+            if (FlatDist(transform.position, goal) < 1.0f) return true;
+            if ((goal - _destSet).sqrMagnitude > 0.25f || _agent.pathPending) return false; // not on its way there yet
+            // as close as it can get (the spot is inside something, or only partly reachable)
+            return _agent.hasPath ? _agent.remainingDistance <= _agent.stoppingDistance + 0.2f : _stateTime > 0.5f;
+        }
+
+        void LookAt(Vector3 point, out float yaw, out float pitch)
+        {
+            Vector3 d = point - EyePosition;
+            yaw = Yaw(d);
+            pitch = -Mathf.Atan2(d.y, new Vector2(d.x, d.z).magnitude) * Mathf.Rad2Deg;
+        }
+
+        /// <summary>A noise somewhere: come and look if it's within hearing range, or in plain sight.</summary>
+        public void Hear(Vector3 pos)
+        {
+            if (!_built || !Authority) return;
+            if (_state == State.Alerted && _seeing) return; // busy shooting
+            float d = Vector3.Distance(EyePosition, pos);
+            bool heard = d <= hearingRange;
+            bool seen = !heard && d <= viewRange && InCone(pos) && !Physics.Linecast(EyePosition, pos + Vector3.up * 0.2f, Layers.World, QueryTriggerInteraction.Ignore);
+            if (!heard && !seen) return;
+
+            // the closest walkable spot next to the noise
+            Vector3 goal = pos;
+            if (NavMesh.SamplePosition(pos, out var hit, 3f, NavMesh.AllAreas)) goal = hit.position;
+            _goal = goal;
+            if (_state == State.Alerted) _lastSeen = goal;
+            else Enter(State.Investigate);
+        }
+
+        // ------------------------------------------------------------------ sight & shooting
+
+        bool InCone(Vector3 point)
+        {
+            Vector3 d = point - EyePosition;
+            Vector3 fwd = Quaternion.Euler(0, ViewYaw, 0) * Vector3.forward;
+            return Vector3.Angle(fwd, d) <= viewAngle * 0.5f;
+        }
+
+        bool CanSee(HumanPlayer h, out Vector3 point)
+        {
+            point = default;
+            if (h == null || h.Health <= 0f) return false;
+            Vector3 eye = EyePosition;
+            // head first, then chest, then hips: any of them visible counts
+            for (int i = 0; i < 3; i++)
+            {
+                Vector3 p = i == 0 ? h.HeadCenter : i == 1 ? h.ChestCenter : h.HipCenter;
+                Vector3 d = p - eye;
+                if (d.sqrMagnitude > viewRange * viewRange) continue;
+                if (!InCone(p)) continue;
+                if (Physics.Linecast(eye, p, Layers.World, QueryTriggerInteraction.Ignore)) continue;
+                point = h.ChestCenter;
+                return true;
+            }
+            return false;
+        }
+
+        Vector3 Muzzle => _gun != null ? _gun.position + _gun.forward * (_gun.localScale.z * 0.5f + 0.02f) : EyePosition;
+
+        void Fire(HumanPlayer human)
+        {
+            Vector3 muzzle = Muzzle;
+            Vector3 target = human.ChestCenter;
+            float dist = Vector3.Distance(EyePosition, target);
+            float chance = Mathf.Lerp(nearHitChance, farHitChance, Mathf.InverseLerp(nearRange, farRange, dist));
+            Vector3 end;
+            if (Random.value < chance)
+            {
+                end = target + Random.insideUnitSphere * 0.12f;
+                human.TakeDamage(damage);
+            }
+            else
+            {
+                // a near miss: whizzes past and hits whatever is behind
+                Vector3 dir = (target - muzzle).normalized;
+                Vector3 side = Vector3.Cross(dir, Random.onUnitSphere);
+                if (side.sqrMagnitude < 1e-4f) side = Vector3.Cross(dir, Vector3.up);
+                Vector3 aim = target + side.normalized * Random.Range(0.45f, 1.2f);
+                Vector3 d2 = (aim - muzzle).normalized;
+                end = Physics.Raycast(muzzle, d2, out var hit, 80f, Layers.World, QueryTriggerInteraction.Ignore) ? hit.point : muzzle + d2 * 80f;
+            }
+            Tracer.Spawn(muzzle, end, broadcast: true);
+        }
+
+        // ------------------------------------------------------------------ gun follows the hands
+
+        void LateUpdate()
+        {
+            if (_gun == null || Body == null) return;
+            Vector3 aim = ViewRotation * Vector3.forward;
+            if (ViewPitch > 70f || ViewPitch < -70f) aim = Quaternion.Euler(Mathf.Clamp(ViewPitch, -70f, 70f), ViewYaw, 0) * Vector3.forward;
+            _gun.rotation = Quaternion.LookRotation(aim, Vector3.up);
+            // grip in the right palm, barrel forward past the left hand
+            _gun.position = Body.RightPalm + aim * (_gun.localScale.z * 0.5f - 0.1f) + Vector3.up * 0.02f;
+        }
+
+        // ------------------------------------------------------------------ network
+
+        void UpdateRemote(float dt)
+        {
+            if (!_hasNet) return;
+            _netPos += Velocity * dt;
+            float k = 1f - Mathf.Exp(-14f * dt);
+            Vector3 pos = Vector3.Lerp(transform.position, _netPos, k);
+            if ((pos - _netPos).sqrMagnitude > 9f) pos = _netPos;
+            transform.position = pos;
+            BodyYaw = Mathf.LerpAngle(BodyYaw, _netBodyYaw, k);
+            ViewYaw = Mathf.LerpAngle(ViewYaw, _netViewYaw, k);
+            ViewPitch = Mathf.Lerp(ViewPitch, _netPitch, k);
+        }
+
+        static float _sendTimer;
+
+        /// <summary>Called every frame by Game on the human's machine.</summary>
+        public static void SendUpdates(float dt)
+        {
+            if (All.Count == 0) return;
+            _sendTimer -= dt;
+            if (_sendTimer > 0f) return;
+            _sendTimer = 1f / 20f;
+            using var w = Net.Writer(8 + All.Count * 48);
+            w.WriteValueSafe((byte)All.Count);
+            foreach (var g in All)
+            {
+                w.WriteValueSafe((byte)g.Id);
+                w.WriteValueSafe(g.transform.position);
+                w.WriteValueSafe(g.Velocity);
+                w.WriteValueSafe(g.BodyYaw);
+                w.WriteValueSafe(g.ViewYaw);
+                w.WriteValueSafe(g.ViewPitch);
+                w.WriteValueSafe((byte)g._state);
+            }
+            Net.Send(Msg, w, reliable: false);
+        }
+
+        public static void Receive(FastBufferReader r)
+        {
+            r.ReadValueSafe(out byte count);
+            for (int i = 0; i < count; i++)
+            {
+                r.ReadValueSafe(out byte id);
+                r.ReadValueSafe(out Vector3 pos);
+                r.ReadValueSafe(out Vector3 vel);
+                r.ReadValueSafe(out float bodyYaw);
+                r.ReadValueSafe(out float viewYaw);
+                r.ReadValueSafe(out float pitch);
+                r.ReadValueSafe(out byte state);
+                Guard g = null;
+                foreach (var x in All) if (x.Id == id) { g = x; break; }
+                if (g == null || Authority) continue;
+                g._netPos = pos;
+                g.Velocity = vel;
+                g._netBodyYaw = bodyYaw;
+                g._netViewYaw = viewYaw;
+                g._netPitch = pitch;
+                g._state = (State)state;
+                if (!g._hasNet)
+                {
+                    g._hasNet = true;
+                    g.transform.position = pos;
+                    g.BodyYaw = bodyYaw; g.ViewYaw = viewYaw; g.ViewPitch = pitch;
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------ helpers
+
+        static float Yaw(Vector3 d) => Mathf.Atan2(d.x, d.z) * Mathf.Rad2Deg;
+
+        static float FlatDist(Vector3 a, Vector3 b)
+        {
+            a.y = b.y = 0;
+            return Vector3.Distance(a, b);
+        }
+
+        // ------------------------------------------------------------------ gizmos
+
+        /// <summary>Editor toggles (Athi > Guards menu): show every guard's sight / hearing range.</summary>
+        public static bool GizmoSightAll = true, GizmoHearingAll = true;
+
+        void OnDrawGizmos()
+        {
+            Vector3 hips = transform.position;
+            Vector3 eye = Application.isPlaying && Body != null ? EyePosition : hips + Vector3.up * 0.86f;
+            float yaw = Application.isPlaying && _built ? ViewYaw : transform.eulerAngles.y;
+
+            // body
+            Gizmos.color = new Color(color.r, color.g, color.b, 0.9f);
+            if (!Application.isPlaying)
+            {
+                Gizmos.DrawWireCube(hips + Vector3.up * 0.03f, new Vector3(0.6f, 1.95f, 0.6f));
+                Gizmos.DrawRay(eye, Quaternion.Euler(0, yaw, 0) * Vector3.forward * 0.8f);
+            }
+
+            if (showSightGizmo && GizmoSightAll)
+            {
+                Color c = _state == State.Alerted ? new Color(1f, 0.2f, 0.2f, 0.9f)
+                    : _spot > 0f ? new Color(1f, 0.75f, 0.1f, 0.9f)
+                    : new Color(1f, 0.95f, 0.3f, 0.6f);
+                DrawCone(eye, yaw, viewAngle, viewRange, c);
+            }
+            if (showHearingGizmo && GizmoHearingAll)
+            {
+                Gizmos.color = new Color(0.3f, 0.8f, 1f, 0.5f);
+                DrawCircle(eye, hearingRange);
+                DrawCircle(new Vector3(eye.x, hips.y - FeetBelowHips + 0.05f, eye.z), hearingRange);
+            }
+        }
+
+        static void DrawCone(Vector3 eye, float yaw, float angle, float range, Color c)
+        {
+            Gizmos.color = c;
+            float half = angle * 0.5f;
+            const int seg = 24;
+            // horizontal fan
+            Vector3 prev = eye + Quaternion.Euler(0, yaw - half, 0) * Vector3.forward * range;
+            Gizmos.DrawLine(eye, prev);
+            for (int i = 1; i <= seg; i++)
+            {
+                Vector3 p = eye + Quaternion.Euler(0, yaw - half + angle * i / seg, 0) * Vector3.forward * range;
+                Gizmos.DrawLine(prev, p);
+                prev = p;
+            }
+            Gizmos.DrawLine(eye, prev);
+            // vertical fan (the cone is round)
+            prev = eye + Quaternion.Euler(-half, yaw, 0) * Vector3.forward * range;
+            Gizmos.DrawLine(eye, prev);
+            for (int i = 1; i <= seg; i++)
+            {
+                Vector3 p = eye + Quaternion.Euler(-half + angle * i / seg, yaw, 0) * Vector3.forward * range;
+                Gizmos.DrawLine(prev, p);
+                prev = p;
+            }
+            Gizmos.DrawLine(eye, prev);
+            // rim
+            Quaternion fwd = Quaternion.Euler(0, yaw, 0);
+            float r = Mathf.Sin(half * Mathf.Deg2Rad) * range, along = Mathf.Cos(half * Mathf.Deg2Rad) * range;
+            Vector3 center = eye + fwd * Vector3.forward * along;
+            prev = center + fwd * new Vector3(r, 0, 0);
+            for (int i = 1; i <= 32; i++)
+            {
+                float a = i / 32f * Mathf.PI * 2f;
+                Vector3 p = center + fwd * new Vector3(Mathf.Cos(a) * r, Mathf.Sin(a) * r, 0);
+                Gizmos.DrawLine(prev, p);
+                prev = p;
+            }
+        }
+
+        static void DrawCircle(Vector3 c, float r)
+        {
+            Vector3 prev = c + new Vector3(r, 0, 0);
+            for (int i = 1; i <= 48; i++)
+            {
+                float a = i / 48f * Mathf.PI * 2f;
+                Vector3 p = c + new Vector3(Mathf.Cos(a) * r, 0, Mathf.Sin(a) * r);
+                Gizmos.DrawLine(prev, p);
+                prev = p;
+            }
+        }
+    }
+}

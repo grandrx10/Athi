@@ -57,6 +57,11 @@ namespace Athi
             Net.On(Pushable.Msg, Pushable.Receive);
             Net.On(AIController.Msg, AIController.Receive);
             Net.On(DataTrail.Msg, DataTrail.Receive);
+            Net.On(Guard.Msg, Guard.Receive);
+            Net.On(Tracer.Msg, Tracer.Receive);
+            Net.On(ColaCan.Msg, ColaCan.Receive);
+            Net.On(VendingMachine.Msg, VendingMachine.Receive);
+            Net.On(Hackable.ActivateMsg, Hackable.ReceiveActivate);
             Net.PeerJoined += OnPeerJoined;
             Net.Ended += OnSessionEnded;
 
@@ -230,8 +235,11 @@ namespace Athi
             Phase = Phase.Playing;
             Paused = false;
 
+            ColaCan.ClearAll();
             Pushable.PrepareAll();
             Hackable.PrepareAll();
+            if (HumanAuthority) GuardNav.Build(); // guards are simulated on the human's machine
+            Guard.PrepareAll(HumanAuthority);
             if (Human != null) Destroy(Human.gameObject);
             var sp = SpawnPoint.Find();
             Human = HumanPlayer.Create(sp.position, sp.eulerAngles.y, solo || LocalRole == Role.Human);
@@ -278,8 +286,10 @@ namespace Athi
             if (AI.Active || AI.Suspended) AI.End();
             if (Human != null) Destroy(Human.gameObject);
             Human = null;
+            ColaCan.ClearAll();
             Pushable.PrepareAll();
             Hackable.PrepareAll();
+            Guard.PrepareAll(false);
             Phase = Phase.Menu;
             Paused = false;
             Solo = false;
@@ -295,14 +305,24 @@ namespace Athi
             {
                 if (Inp.DownRaw(Key.Escape)) SetPaused(!Paused);
                 if (Solo && Inp.Down(Key.F)) SwapSoloRole();
-                if (HumanAuthority && Net.Online) Pushable.SendUpdates(Time.deltaTime);
+                if (HumanAuthority && Net.Online)
+                {
+                    Pushable.SendUpdates(Time.deltaTime);
+                    Guard.SendUpdates(Time.deltaTime);
+                    ColaCan.SendUpdates(Time.deltaTime);
+                }
             }
 
-            bool lockIt = Phase == Phase.Playing && !Paused &&
-                          (LocalRole == Role.Human || (AI.Active && AI.WantsCursorLock));
-            var want = lockIt ? CursorLockMode.Locked : CursorLockMode.None;
+            // human: locked mouse look. AI: free cursor (kept inside the window while in a device, hidden mid-zoom)
+            var want = CursorLockMode.None;
+            bool visible = true;
+            if (Phase == Phase.Playing && !Paused)
+            {
+                if (LocalRole == Role.Human) { want = CursorLockMode.Locked; visible = false; }
+                else if (AI.Active) { want = AI.CursorMode; visible = AI.CursorVisible; }
+            }
             if (Cursor.lockState != want) Cursor.lockState = want;
-            Cursor.visible = !lockIt;
+            Cursor.visible = visible;
         }
     }
 }
