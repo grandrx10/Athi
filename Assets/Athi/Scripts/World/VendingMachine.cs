@@ -32,6 +32,8 @@ namespace Athi
         public Vector3 ejectDirection = Vector3.zero;
         [Tooltip("Height of the dispensing flap above the bottom of the machine.")]
         public float spoutHeight = 0.45f;
+        [Tooltip("How fast cans fly out of the front (m/s, ±25%).")]
+        public float ejectSpeed = 7f;
 
         int _remaining;
         float _cooldownLeft;
@@ -91,7 +93,7 @@ namespace Athi
             for (int i = 0; i < n; i++)
             {
                 Vector3 pos = SpoutPosition + side * Random.Range(-0.12f, 0.12f);
-                Vector3 vel = front * Random.Range(2.2f, 4.2f) + Vector3.up * Random.Range(1.2f, 2.6f) + side * Random.Range(-1.3f, 1.3f);
+                Vector3 vel = front * Random.Range(ejectSpeed * 0.75f, ejectSpeed * 1.25f) + Vector3.up * Random.Range(2f, 3.5f) + side * Random.Range(-1.6f, 1.6f);
                 ColaCan.Spawn(pos, vel);
                 Flash();
                 yield return new WaitForSeconds(Random.Range(0.08f, 0.16f));

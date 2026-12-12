@@ -151,9 +151,14 @@ namespace Athi
             bool canPush = human && motor != null && (motor.PushCandidate != null || motor.CanCandidate != null);
             bool hanging = human && motor != null && (motor.Mode == HumanMode.Hang || motor.Mode == HumanMode.Climb);
 
-            _dot.enabled = human && !paused && !pushing && !canPush;
+            var aiCtl = g.AI;
+            bool aiInDevice = !human && aiCtl != null && aiCtl.Active && aiCtl.InDevice;
+            // human, or the AI looking through a device: a centre dot to aim with (red on a hackable device)
+            _dot.enabled = !paused && ((human && !pushing && !canPush) || aiInDevice);
             PlaceGrabMarker(human && !paused && motor != null && motor.CanGrab, motor);
-            _dot.color = new Color(1, 1, 1, hanging ? 0.35f : 0.85f);
+            _dot.color = aiInDevice
+                ? (aiCtl.HoveringDevice ? new Color(1f, 0.3f, 0.35f, 1f) : new Color(1, 1, 1, 0.85f))
+                : new Color(1, 1, 1, hanging ? 0.35f : 0.85f);
             _hand.enabled = human && !paused && (pushing || canPush);
             _hand.color = pushing ? UIKit.Mint : new Color(1, 1, 1, 0.8f);
             _hand.rectTransform.localScale = Vector3.one * (pushing ? 1.15f : 1f);

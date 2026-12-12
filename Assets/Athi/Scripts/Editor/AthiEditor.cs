@@ -32,6 +32,7 @@ namespace Athi.EditorTools
                 InstallRendererFeatures(false);
                 if (!File.Exists(PlayerPrefabPath)) CreatePlayerPrefab();
                 else UpgradePlayerPrefab();
+                SetupMainCharacter(false);
             };
         }
 
@@ -177,6 +178,277 @@ namespace Athi.EditorTools
             EditorUtility.SetDirty(prefab);
             AssetDatabase.SaveAssets();
             Debug.Log("[Athi] Player prefab updated to the new jump / launch defaults.");
+        }
+
+        // ------------------------------------------------------------------ main character model
+
+        const string MainModelPath = "Assets/Athi/Resources/Prefabs/girlll (1).fbx";
+        const string MainMatDir = "Assets/Athi/Resources/Prefabs/Materials";
+        const string MainBodyMatPath = MainMatDir + "/body.mat";
+        const string MainHeadMatPath = MainMatDir + "/head.mat";
+        const string MainBodyTexPath = "Assets/Athi/Resources/Prefabs/body.png";
+        const string MainHeadTexPath = "Assets/Athi/Resources/Prefabs/head.png";
+        const string MainModelName = "MainCharacter";
+        const float MainModelScale = 0.3f;
+        /// <summary>Bump to redo the automatic setup of the player prefab once (stored in HumanBody.modelSetupVersion).</summary>
+        const int MainSetupVersion = 4;
+        const float FeetBelowHips = 0.945f; // the player's root is at the hips (see HumanPlayer.ConfigureController)
+
+        [MenuItem("Athi/Rebuild Main Character Model")]
+        static void RebuildMainCharacterMenu()
+        {
+            if (SetupMainCharacter(true)) PingPlayerPrefab();
+        }
+
+        /// <summary>
+        /// Puts the main character (girlll) under the player prefab's "PlayerModel" at 0.3 scale, standing on the
+        /// bottom of the capsule and facing +Z, with the body / head textures on toon materials. The model's own
+        /// Animator is removed: HumanBody poses the bones procedurally. Runs once by itself; the menu item redoes it.
+        /// </summary>
+        static bool SetupMainCharacter(bool force)
+        {
+            var fbx = AssetDatabase.LoadAssetAtPath<GameObject>(MainModelPath);
+            var toon = Shader.Find("Athi/Toon");
+            if (fbx == null || toon == null || !File.Exists(PlayerPrefabPath))
+            {
+                Debug.LogWarning($"[Athi] Main character setup skipped: model {(fbx != null ? "ok" : "missing")}, " +
+                                 $"toon shader {(toon != null ? "ok" : "missing")}, prefab {(File.Exists(PlayerPrefabPath) ? "ok" : "missing")}.");
+                return false;
+            }
+            if (!force)
+            {
+                if (EditorApplication.isPlayingOrWillChangePlaymode) return false;
+                var asset = AssetDatabase.LoadAssetAtPath<GameObject>(PlayerPrefabPath);
+                if (asset == null) return false;
+                var hb = asset.GetComponent<HumanBody>();
+                if (hb == null || hb.modelSetupVersion >= MainSetupVersion) return false; // done already
+            }
+
+            var root = PrefabUtility.LoadPrefabContents(PlayerPrefabPath);
+            try
+            {
+                var modelRoot = root.transform.Find("PlayerModel");
+                if (!force && modelRoot != null && modelRoot.Find(MainModelName) != null) return false;
+
+                // the first person body cuts the head out of the meshes, which needs them readable
+                var importer = (ModelImporter)AssetImporter.GetAtPath(MainModelPath);
+                if (importer != null && !importer.isReadable)
+                {
+                    importer.isReadable = true;
+                    importer.SaveAndReimport();
+                    fbx = AssetDatabase.LoadAssetAtPath<GameObject>(MainModelPath);
+                }
+                var bodyMat = SetupMainMaterial(MainBodyMatPath, MainBodyTexPath, toon, false);
+                var headMat = SetupMainMaterial(MainHeadMatPath, MainHeadTexPath, toon, false); // no clip: the face skin samples transparent texels
+
+                if (modelRoot == null)
+                {
+                    modelRoot = new GameObject("PlayerModel").transform;
+                    modelRoot.SetParent(root.transform, false);
+                }
+                for (int i = modelRoot.childCount - 1; i >= 0; i--) Object.DestroyImmediate(modelRoot.GetChild(i).gameObject);
+                modelRoot.localPosition = Vector3.zero;
+                modelRoot.localRotation = Quaternion.identity;
+                modelRoot.localScale = Vector3.one;
+
+                var inst = (GameObject)PrefabUtility.InstantiatePrefab(fbx, modelRoot);
+                PrefabUtility.UnpackPrefabInstance(inst, PrefabUnpackMode.Completely, InteractionMode.AutomatedAction);
+                inst.name = MainModelName;
+                var t = inst.transform;
+                t.localPosition = Vector3.zero;
+                t.localRotation = Quaternion.identity;
+                t.localScale = Vector3.one * MainModelScale;
+
+                // its own animator / animation clips are not used
+                foreach (var a in inst.GetComponentsInChildren<Animator>(true)) Object.DestroyImmediate(a);
+                foreach (var a in inst.GetComponentsInChildren<Animation>(true)) Object.DestroyImmediate(a);
+                // the FBX's default pose isn't the T-pose the mesh was skinned in: HumanBody's rest pose should be
+                RestoreBindPose(inst, false);
+
+                // body texture on the body, head texture on everything else (face, hair, eyes...)
+                foreach (var r in inst.GetComponentsInChildren<Renderer>(true))
+                {
+                    var mats = r.sharedMaterials;
+                    // some parts (the face skin, "Cube.002") come out of the FBX with no material slot at all
+                    var rm = r is SkinnedMeshRenderer rs ? rs.sharedMesh : r.GetComponent<MeshFilter>()?.sharedMesh;
+                    if (mats.Length == 0 && rm != null) mats = new Material[Mathf.Max(1, rm.subMeshCount)];
+                    if (mats.Length == 0) continue;
+                    var mat = r.name.StartsWith("body", System.StringComparison.OrdinalIgnoreCase) ? bodyMat : headMat;
+                    for (int i = 0; i < mats.Length; i++) mats[i] = mat;
+                    r.sharedMaterials = mats;
+                }
+
+                var bones = new Dictionary<string, Transform>();
+                foreach (var b in inst.GetComponentsInChildren<Transform>(true))
+                    if (!bones.ContainsKey(b.name)) bones[b.name] = b;
+                Vector3 L(string n) => bones.TryGetValue(n, out var b) ? modelRoot.InverseTransformPoint(b.position) : Vector3.zero;
+
+                // stand up straight (head above the pelvis), then face +Z (where the toes point)
+                if (bones.ContainsKey("pelvis") && bones.ContainsKey("head"))
+                {
+                    Vector3 up = L("head") - L("pelvis");
+                    if (up.sqrMagnitude > 1e-6f) t.localRotation = Quaternion.FromToRotation(up.normalized, Vector3.up) * t.localRotation;
+                }
+                if (bones.ContainsKey("left_ball") && bones.ContainsKey("right_ball"))
+                {
+                    Vector3 toes = (L("left_ball") - L("left_ankle")) + (L("right_ball") - L("right_ankle"));
+                    toes.y = 0;
+                    if (toes.sqrMagnitude > 1e-6f)
+                        t.localRotation = Quaternion.AngleAxis(-Mathf.Atan2(toes.x, toes.z) * Mathf.Rad2Deg, Vector3.up) * t.localRotation;
+                }
+
+                // soles on the bottom of the capsule, pelvis over the root
+                float sole = float.MaxValue, top = float.MinValue;
+                // skin the rest pose by hand (BakeMesh gets the scale of this FBX's 100x mesh nodes wrong)
+                var toModel = modelRoot.worldToLocalMatrix;
+                foreach (var smr in inst.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+                {
+                    var mesh = smr.sharedMesh;
+                    if (mesh == null || !mesh.isReadable || smr.sharedMaterials.Length == 0) continue;
+                    var verts = mesh.vertices;
+                    var weights = mesh.boneWeights;
+                    var bind = mesh.bindposes;
+                    var sb = smr.bones;
+                    var skin = new Matrix4x4[sb.Length];
+                    for (int i = 0; i < sb.Length; i++)
+                        skin[i] = sb[i] != null && i < bind.Length ? toModel * sb[i].localToWorldMatrix * bind[i] : toModel * smr.transform.localToWorldMatrix;
+                    bool skinned = weights.Length == verts.Length && skin.Length > 0;
+                    var rigid = toModel * smr.transform.localToWorldMatrix;
+                    for (int v = 0; v < verts.Length; v++)
+                    {
+                        Vector3 p;
+                        if (skinned)
+                        {
+                            var w = weights[v];
+                            p = skin[w.boneIndex0].MultiplyPoint3x4(verts[v]) * w.weight0 + skin[w.boneIndex1].MultiplyPoint3x4(verts[v]) * w.weight1 +
+                                skin[w.boneIndex2].MultiplyPoint3x4(verts[v]) * w.weight2 + skin[w.boneIndex3].MultiplyPoint3x4(verts[v]) * w.weight3;
+                        }
+                        else p = rigid.MultiplyPoint3x4(verts[v]);
+                        sole = Mathf.Min(sole, p.y);
+                        top = Mathf.Max(top, p.y);
+                    }
+                }
+                if (sole == float.MaxValue) sole = Mathf.Min(L("left_ball").y, L("right_ball").y);
+                Vector3 pelvis = L("pelvis");
+                t.localPosition += new Vector3(-pelvis.x, -FeetBelowHips - sole, -pelvis.z);
+
+                // the leg IK puts the ankles at HumanBody.groundY
+                float ankle = (L("left_ankle").y + L("right_ankle").y) * 0.5f;
+                var body = root.GetComponent<HumanBody>();
+                if (body != null)
+                {
+                    body.model = modelRoot;
+                    body.groundY = ankle;
+                    body.modelSetupVersion = MainSetupVersion;
+                }
+
+                Layers.SetRecursive(inst, Layers.Player);
+                PrefabUtility.SaveAsPrefabAsset(root, PlayerPrefabPath);
+                AssetDatabase.SaveAssets();
+                float height = top - sole;
+                Debug.Log($"[Athi] Main character set up in {PlayerPrefabPath}: scale {MainModelScale}, height {height:F2} m " +
+                          $"(capsule {1.95f:F2} m), hips {L("pelvis").y + FeetBelowHips:F2} m, ankles at {ankle:F3}, " +
+                          $"shoulders L{L("left_shoulder")} R{L("right_shoulder")}, wrists L{L("left_wrist")} R{L("right_wrist")}, toes L{L("left_ball_end")}.");
+                return true;
+            }
+            finally
+            {
+                PrefabUtility.UnloadPrefabContents(root);
+            }
+        }
+
+        /// <summary>
+        /// Puts every bone back where it was when the mesh was skinned (the T-pose), from the meshes' bind poses.
+        /// Returns how many bones moved.
+        /// </summary>
+        static int RestoreBindPose(GameObject go, bool undo)
+        {
+            var world = new Dictionary<Transform, Matrix4x4>();
+            foreach (var smr in go.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+            {
+                var mesh = smr.sharedMesh;
+                if (mesh == null) continue;
+                var bind = mesh.bindposes;
+                var bones = smr.bones;
+                for (int i = 0; i < bones.Length && i < bind.Length; i++)
+                    if (bones[i] != null && !world.ContainsKey(bones[i]))
+                        world[bones[i]] = smr.transform.localToWorldMatrix * bind[i].inverse;
+            }
+            // the bind poses are relative to the mesh nodes, which this FBX imports at an odd angle, so the T-pose comes
+            // out lying down: stand it back up around the pelvis (head up, toes along the object's forward)
+            Transform Named(string n) { foreach (var k in world.Keys) if (k.name == n) return k; return null; }
+            var pelvis = Named("pelvis");
+            var head = Named("head");
+            if (pelvis != null && head != null)
+            {
+                Vector3 pel = world[pelvis].GetPosition();
+                Vector3 up = go.transform.up;
+                Quaternion r = Quaternion.FromToRotation(world[head].GetPosition() - pel, up);
+                Transform la = Named("left_ankle"), lb = Named("left_ball"), ra = Named("right_ankle"), rb = Named("right_ball");
+                if (la != null && lb != null && ra != null && rb != null)
+                {
+                    Vector3 toes = r * (world[lb].GetPosition() - world[la].GetPosition() + world[rb].GetPosition() - world[ra].GetPosition());
+                    toes = Vector3.ProjectOnPlane(toes, up);
+                    Vector3 fwd = Vector3.ProjectOnPlane(go.transform.forward, up);
+                    if (toes.sqrMagnitude > 1e-8f && fwd.sqrMagnitude > 1e-8f)
+                        r = Quaternion.AngleAxis(Vector3.SignedAngle(toes, fwd, up), up) * r;
+                }
+                var fix = Matrix4x4.Translate(pelvis.position) * Matrix4x4.Rotate(r) * Matrix4x4.Translate(-pel);
+                foreach (var k in new List<Transform>(world.Keys)) world[k] = fix * world[k];
+            }
+
+            int Depth(Transform t) { int d = 0; for (; t != null; t = t.parent) d++; return d; }
+            var order = new List<Transform>(world.Keys);
+            order.Sort((a, b) => Depth(a).CompareTo(Depth(b))); // parents first
+            foreach (var t in order)
+            {
+                if (undo) Undo.RecordObject(t, "Reset To T-Pose");
+                var m = world[t];
+                t.SetPositionAndRotation(m.GetPosition(), m.rotation);
+            }
+            return order.Count;
+        }
+
+        [MenuItem("Athi/Reset Selected To T-Pose")]
+        static void ResetSelectedToBindPose()
+        {
+            int n = 0;
+            foreach (var go in Selection.gameObjects) n += RestoreBindPose(go, true);
+            Debug.Log($"[Athi] {n} bone(s) reset to the skinned (T) pose.");
+        }
+
+        [MenuItem("Athi/Reset Selected To T-Pose", true)]
+        static bool ResetSelectedToBindPoseValid() => Selection.gameObjects.Length > 0;
+
+        /// <summary>The main character's material on the Athi toon shader with its texture as the base map (first time only).</summary>
+        static Material SetupMainMaterial(string path, string texPath, Shader toon, bool alphaClip)
+        {
+            // the head material was saved as "hea.mat"
+            string old = MainMatDir + "/hea.mat";
+            if (path == MainHeadMatPath && !File.Exists(path) && File.Exists(old)) AssetDatabase.RenameAsset(old, "head");
+
+            var m = AssetDatabase.LoadAssetAtPath<Material>(path);
+            if (m == null)
+            {
+                m = new Material(toon);
+                AssetDatabase.CreateAsset(m, path);
+            }
+            if (m.shader == toon) return m; // already set up: keep any tweaks
+
+            var tex = AssetDatabase.LoadAssetAtPath<Texture2D>(texPath);
+            m.shader = toon;
+            m.SetTexture("_BaseMap", tex);
+            m.SetColor("_BaseColor", Color.white);
+            m.SetColor("_EmissionColor", Color.black); // the body had its texture in emission on a black base
+            if (m.HasProperty("_EmissionMap")) m.SetTexture("_EmissionMap", null);
+            m.DisableKeyword("_EMISSION");
+            m.SetFloat("_Cull", (float)UnityEngine.Rendering.CullMode.Off);
+            m.SetFloat("_AlphaClip", alphaClip ? 1f : 0f);
+            m.SetFloat("_Cutoff", 0.5f);
+            if (alphaClip) m.EnableKeyword("_ALPHATEST_ON");
+            else m.DisableKeyword("_ALPHATEST_ON");
+            EditorUtility.SetDirty(m);
+            return m;
         }
 
         static void PingPlayerPrefab()

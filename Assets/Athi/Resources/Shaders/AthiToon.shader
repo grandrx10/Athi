@@ -7,11 +7,22 @@ Shader "Athi/Toon"
         [MainTexture] _BaseMap ("Base Map", 2D) = "white" {}
         [MainColor] _BaseColor ("Base Color", Color) = (1, 1, 1, 1)
 
+        [Header(Low Poly)]
+        _FlatShading ("Flat Shading (faceted)", Range(0, 1)) = 1
+        _ColorSteps ("Color Steps (0 = off)", Range(0, 16)) = 0
+
+        [Header(Surface)]
+        [Enum(UnityEngine.Rendering.CullMode)] _Cull ("Cull", Float) = 2
+        [Toggle(_ALPHATEST_ON)] _AlphaClip ("Alpha Clip", Float) = 0
+
         [Header(Cel Lighting)]
         _ShadowColor ("Shadow Tint", Color) = (0.62, 0.64, 0.76, 1)
         _Bands ("Light Bands", Range(1, 5)) = 2
         _BandSoftness ("Band Edge Softness", Range(0.001, 0.25)) = 0.04
         _AmbientStrength ("Ambient Strength", Range(0, 1)) = 0.35
+        _TerminatorColor ("Terminator Glow (light-to-shadow edge)", Color) = (1, 0.5, 0.38, 1)
+        _TerminatorStrength ("Terminator Glow Strength", Range(0, 1)) = 0.3
+        _TerminatorWidth ("Terminator Glow Width", Range(0.02, 0.3)) = 0.1
 
         [Header(Rim)]
         _RimColor ("Rim Color", Color) = (1, 1, 1, 1)
@@ -28,7 +39,7 @@ Shader "Athi/Toon"
         _SpecSize ("Highlight Size", Range(0.001, 0.3)) = 0.06
 
         // used by the borrowed URP/Lit shadow & depth passes
-        [HideInInspector] _Cutoff ("Alpha Cutoff", Range(0, 1)) = 0.5
+        _Cutoff ("Alpha Cutoff", Range(0, 1)) = 0.5
         [HideInInspector] _BumpMap ("Normal Map", 2D) = "bump" {}
         [HideInInspector] _BumpScale ("Normal Scale", Float) = 1
     }
@@ -41,6 +52,7 @@ Shader "Athi/Toon"
         {
             Name "ToonForward"
             Tags { "LightMode" = "UniversalForward" }
+            Cull [_Cull]
 
             HLSLPROGRAM
             #pragma target 3.0
@@ -55,6 +67,7 @@ Shader "Athi/Toon"
             #pragma multi_compile _ _LIGHT_LAYERS
             #pragma multi_compile_fog
             #pragma multi_compile_instancing
+            #pragma shader_feature_local_fragment _ALPHATEST_ON
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
@@ -66,6 +79,9 @@ Shader "Athi/Toon"
                 half _Bands;
                 half _BandSoftness;
                 half _AmbientStrength;
+                half4 _TerminatorColor;
+                half _TerminatorStrength;
+                half _TerminatorWidth;
                 half4 _RimColor;
                 half _RimStrength;
                 half _RimPower;
@@ -73,6 +89,10 @@ Shader "Athi/Toon"
                 half _SpecSize;
                 half _Cutoff;
                 half _BumpScale;
+                half _FlatShading;
+                half _ColorSteps;
+                half _Cull;
+                half _AlphaClip;
                 half4 _EmissionColor;
                 half _HackGlow;
                 half4 _HackColor;
@@ -140,15 +160,25 @@ Shader "Athi/Toon"
                 return diffuse + light.color * spec * _SpecStrength;
             }
 
-            half4 frag(Varyings input) : SV_Target
+            half4 frag(Varyings input, bool frontFace : SV_IsFrontFace) : SV_Target
             {
                 UNITY_SETUP_INSTANCE_ID(input);
                 UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
 
                 half4 tex = SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, input.uv);
+                #if defined(_ALPHATEST_ON)
+                    clip(tex.a * _BaseColor.a - _Cutoff);
+                #endif
                 half3 albedo = tex.rgb * _BaseColor.rgb;
+                // low poly: posterise the texture into a few flat colour steps
+                if (_ColorSteps >= 1.0h) albedo = floor(albedo * _ColorSteps + 0.5h) / _ColorSteps;
 
-                half3 N = normalize(input.normalWS);
+                half3 smoothN = normalize(input.normalWS) * (frontFace ? 1.0h : -1.0h); // double-sided materials light their back faces too
+                // low poly: one normal per triangle (from screen-space derivatives), turned to the same
+                // side as the vertex normal so it's right on every API and on back faces
+                float3 faceN = normalize(cross(ddy(input.positionWS), ddx(input.positionWS)));
+                faceN *= dot(faceN, smoothN) < 0 ? -1.0 : 1.0;
+                half3 N = normalize(lerp(smoothN, (half3)faceN, _FlatShading));
                 half3 V = normalize(GetWorldSpaceViewDir(input.positionWS));
 
                 // main light (+ shadows)
@@ -156,6 +186,15 @@ Shader "Athi/Toon"
                 Light mainLight = GetMainLight(shadowCoord);
                 half mainAmount;
                 half3 color = ToonLight(mainLight, N, V, albedo, mainAmount);
+
+                // painterly warm band where light turns to shadow (faces right on the edge pick it up whole, which
+                // suits the faceted look); cast shadow edges get it too
+                {
+                    half x = saturate((dot(N, mainLight.direction) * 0.5h + 0.5h) * mainLight.shadowAttenuation * mainLight.distanceAttenuation);
+                    half v = x * max(1.0h, _Bands);
+                    half term = saturate(1.0h - abs(frac(v) - 0.5h) / max(0.01h, _TerminatorWidth)) * step(v, max(1.0h, _Bands) - 0.01h);
+                    color += albedo * _TerminatorColor.rgb * mainLight.color * term * _TerminatorStrength;
+                }
 
                 // ambient keeps the dark side readable
                 color += albedo * SampleSH(N) * _AmbientStrength;

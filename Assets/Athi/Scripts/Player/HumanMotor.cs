@@ -5,7 +5,7 @@ namespace Athi
 {
     /// <summary>
     /// First-person movement for the human (runs only on the human's machine).
-    ///   Walk: WASD, Shift sprint, Space jump, C / Ctrl (hold) crouch.
+    ///   Walk: WASD, Shift sprint, Space jump, C / Ctrl toggles crouch (jumping stands you up).
     ///   Ledges: jump at a block edge to grab it automatically (or Space when one is in reach from the ground).
     ///           While hanging: A/D shimmy along the edge (hand over hand), W pull up, S drop, Space launch the
     ///           way you're looking. The camera can turn a full 360.
@@ -80,7 +80,7 @@ namespace Athi
         float _stepL = -1f, _stepR = -1f; // -1 = planted, else 0..1 progress
 
         // crouch
-        bool _crouch;
+        bool _crouch, _crouchToggle;
         float _crouchW;
 
         // push
@@ -134,7 +134,9 @@ namespace Athi
             bool sPress = input && Inp.Down(Key.S);
             bool sHeld = input && Inp.Held(Key.S);
             bool sprint = input && Inp.Held(Key.LeftShift);
-            bool crouchHeld = input && (Inp.Held(Key.C) || Inp.Held(Key.LeftCtrl));
+            // crouch is a toggle: C / Ctrl to crouch, again to stand up
+            if (input && (Inp.Down(Key.C) || Inp.Down(Key.LeftCtrl))) _crouchToggle = !_crouchToggle;
+            bool crouchHeld = _crouchToggle;
             bool throwPress = input && Cursor.lockState == CursorLockMode.Locked && Inp.LeftDown;
 
             _p.HandWeight = 0f;
@@ -174,6 +176,21 @@ namespace Athi
         }
 
         // ------------------------------------------------------------------ walking
+
+        float _stepDist;
+
+        /// <summary>Footsteps guards can hear: one sound per step, carrying 3 (crouched), 6 (walking) or 10 (running).</summary>
+        void MakeSounds(float dt, bool grounded, bool sprint)
+        {
+            float hs = new Vector2(_vel.x, _vel.z).magnitude;
+            if (!grounded || !_cc.isGrounded || hs < 0.5f) { _stepDist = 0f; return; }
+            bool running = sprint && !_crouch && hs > walkSpeed + 0.5f;
+            float stepLength = _crouch ? 0.6f : running ? 1.1f : 0.8f;
+            _stepDist += hs * dt;
+            if (_stepDist < stepLength) return;
+            _stepDist = 0f;
+            Noise.EmitPlayer(transform.position, _crouch ? Noise.CrouchRadius : running ? Noise.RunRadius : Noise.WalkRadius);
+        }
 
         void UpdateWalk(float dt, Vector2 mv, bool jump, bool sprint, bool ePress, bool crouchHeld, bool throwPress)
         {
@@ -248,9 +265,12 @@ namespace Athi
             _vel.x = hv.x;
             _vel.z = hv.z;
 
+            float fallSpeed = -_vel.y;
             var flags = _cc.Move(_vel * dt);
             if ((flags & CollisionFlags.Above) != 0 && _vel.y > 0f) _vel.y = 0f;
             _mode = _cc.isGrounded ? HumanMode.Ground : HumanMode.Air;
+            MakeSounds(dt, grounded, sprint);
+            if (!grounded && _cc.isGrounded && fallSpeed > 3f) Noise.EmitPlayer(transform.position, Noise.LandRadius); // landing
 
             if (_mode == HumanMode.Ground && ePress) TryStartPush();
         }
@@ -262,6 +282,7 @@ namespace Athi
         void SetCrouch(bool on)
         {
             _crouch = on;
+            if (!on) _crouchToggle = false; // stood up (or made to: jump, ledge grab): the next press crouches again
             float h = on ? crouchHeight : StandHeight;
             _cc.height = h;
             _cc.center = new Vector3(0, -FeetBelowHips + h * 0.5f, 0); // feet stay put, the top comes down

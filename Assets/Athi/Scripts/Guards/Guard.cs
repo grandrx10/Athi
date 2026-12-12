@@ -38,8 +38,13 @@ namespace Athi
         public float alertTime = 0.3f;
 
         [Header("Hearing")]
-        [Tooltip("Noises this close are investigated even through walls.")]
+        [Tooltip("Device noises (vending machine, a landing can) this close are investigated even through walls. " +
+                 "The human's own sounds carry their own radius (crouch 3, walk 6, landing 6, run 10).")]
         public float hearingRange = 15f;
+
+        [Header("Reaction")]
+        [Tooltip("Seconds before the guard reacts to anything it hears or sees.")]
+        public float reactionTime = 0.3f;
 
         [Header("Gun")]
         [Tooltip("Seconds to aim after (re)acquiring the human, before firing.")]
@@ -63,7 +68,26 @@ namespace Athi
         public int Id { get; set; }
         public State Current => _state;
 
-        const float FeetBelowHips = 0.945f;
+        public const string GuardModelResource = "Models/Model";
+
+        /// <summary>
+        /// Guard size relative to the old half-scale fellas (1 = 1.95 m): the guard model prefab's root scale / 0.5.
+        /// </summary>
+        static float Size
+        {
+            get
+            {
+                if (_size < 0f)
+                {
+                    var m = Resources.Load<GameObject>(GuardModelResource);
+                    _size = m != null ? Mathf.Max(0.05f, m.transform.localScale.y / 0.5f) : 1f;
+                }
+                return _size;
+            }
+        }
+        static float _size = -1f;
+
+        static float FeetBelowHips => 0.945f * Size;
 
         Vector3 _postPos;
         float _postYaw;
@@ -74,6 +98,9 @@ namespace Athi
         State _state;
         float _spot, _aim, _fireCd, _stateTime, _searchBaseYaw;
         bool _seeing;
+        // reaction delay: how long the human has been in sight, and a heard noise waiting to be reacted to
+        float _seenFor, _noiseIn = -1f;
+        Vector3 _noisePos;
         Vector3 _lastSeen, _goal, _destSet = NoDest;
         static readonly Vector3 NoDest = new(float.MaxValue, 0, 0);
 
@@ -109,16 +136,27 @@ namespace Athi
             _postYaw = transform.eulerAngles.y;
             transform.SetPositionAndRotation(pos, Quaternion.Euler(0, _postYaw, 0));
 
-            // same model as the player (with your prefab's tweaks), in the guard's colour
+            // the guard model (Resources/Models/Model.prefab, at its own scale) in the guard's colour;
+            // without it, the plain fellas FBX at the old half scale
             Transform model = null;
-            var prefab = Resources.Load<GameObject>(HumanPlayer.PrefabResource);
-            GameObject src = prefab != null ? Instantiate(prefab) : null;
-            if (src == null)
+            GameObject src;
+            var guardModel = Resources.Load<GameObject>(GuardModelResource);
+            if (guardModel != null)
+            {
+                src = new GameObject("GuardRig");
+                model = new GameObject("PlayerModel").transform;
+                model.SetParent(src.transform, false);
+                var inst = Instantiate(guardModel, model);
+                inst.name = guardModel.name;
+                inst.transform.localPosition = Vector3.zero; // hips at the guard's root
+                inst.transform.localRotation = Quaternion.identity;
+            }
+            else
             {
                 var fellas = Resources.Load<GameObject>("Models/fellas");
                 src = HumanPlayer.BuildRig(fellas != null ? Instantiate(fellas) : null, null);
+                model = src.transform.Find("PlayerModel");
             }
-            model = src.transform.Find("PlayerModel");
             if (model != null)
             {
                 model.SetParent(transform, false);
@@ -133,9 +171,9 @@ namespace Athi
             DestroyImmediate(src);
 
             var col = gameObject.AddComponent<CapsuleCollider>();
-            col.height = 1.95f;
-            col.radius = 0.32f;
-            col.center = new Vector3(0, -FeetBelowHips + 1.95f * 0.5f, 0);
+            col.height = 1.95f * Size;
+            col.radius = 0.32f * Size;
+            col.center = new Vector3(0, -FeetBelowHips + col.height * 0.5f, 0);
 
             // placeholder gun: a dark block (remodel later)
             var gun = GameObject.CreatePrimitive(PrimitiveType.Cube);
@@ -152,6 +190,12 @@ namespace Athi
             Mode = HumanMode.Ground;
             BodyYaw = ViewYaw = _postYaw;
             Body = gameObject.AddComponent<HumanBody>();
+            // the gait is tuned for the half-scale fellas: scale it with the model
+            Body.groundY *= Size;
+            Body.soleBelowHips = FeetBelowHips;
+            Body.stanceWidth *= Size;
+            Body.maxStride *= Size;
+            Body.stepHeight *= Size;
             Body.Init(model);
             Body.SetFirstPerson(false);
         }
@@ -161,7 +205,8 @@ namespace Athi
         {
             Build();
             _state = State.Idle;
-            _spot = _aim = _fireCd = _stateTime = 0f;
+            _spot = _aim = _fireCd = _stateTime = _seenFor = 0f;
+            _noiseIn = -1f;
             _seeing = false;
             if (_agent != null && _agent.enabled)
             {
@@ -237,7 +282,16 @@ namespace Athi
         void Think(float dt, HumanPlayer human)
         {
             _stateTime += dt;
-            _seeing = CanSee(human, out Vector3 seenPoint);
+            // the guard only reacts to what it sees after reactionTime of seeing it
+            bool inSight = CanSee(human, out Vector3 seenPoint);
+            _seenFor = inSight ? _seenFor + dt : 0f;
+            _seeing = inSight && _seenFor >= reactionTime;
+            // ...and to what it heard reactionTime ago
+            if (_noiseIn >= 0f)
+            {
+                _noiseIn -= dt;
+                if (_noiseIn < 0f) ReactToNoise(_noisePos);
+            }
             if (_seeing) _lastSeen = human.transform.position + Vector3.down * 0.9f; // at their feet, on the floor
 
             float lookYaw = BodyYaw, lookPitch = 0f;
@@ -381,15 +435,47 @@ namespace Athi
         }
 
         /// <summary>A noise somewhere: come and look if it's within hearing range, or in plain sight.</summary>
-        public void Hear(Vector3 pos)
+        /// <param name="radius">How far the sound carries (the human's steps); negative: a device noise, heard within
+        /// hearingRange or seen within viewRange.</param>
+        public void Hear(Vector3 pos, float radius = -1f)
         {
             if (!_built || !Authority) return;
             if (_state == State.Alerted && _seeing) return; // busy shooting
             float d = Vector3.Distance(EyePosition, pos);
-            bool heard = d <= hearingRange;
-            bool seen = !heard && d <= viewRange && InCone(pos) && !Physics.Linecast(EyePosition, pos + Vector3.up * 0.2f, Layers.World, QueryTriggerInteraction.Ignore);
+            bool heard, seen;
+            if (radius >= 0f)
+            {
+                // the human's own sounds: heard within their radius (seeing them is CanSee's job)
+                heard = Vector3.Distance(transform.position, pos) <= radius;
+                seen = false;
+            }
+            else
+            {
+                heard = d <= hearingRange;
+                seen = !heard && d <= viewRange && InCone(pos) && !Physics.Linecast(EyePosition, pos + Vector3.up * 0.2f, Layers.World, QueryTriggerInteraction.Ignore);
+            }
+            // the human's sounds don't go through walls / objects (device noises do)
+            if (heard && radius >= 0f && !Audible(pos)) heard = false;
             if (!heard && !seen) return;
 
+            // react after reactionTime (a newer noise moves the spot but doesn't restart the delay)
+            _noisePos = pos;
+            if (_noiseIn < 0f) _noiseIn = reactionTime;
+        }
+
+        /// <summary>Nothing solid between the guard's head and the sound (the last bit, where the source itself is, is ignored).</summary>
+        bool Audible(Vector3 pos)
+        {
+            Vector3 from = EyePosition, to = pos + Vector3.up * 0.2f;
+            Vector3 d = to - from;
+            float len = d.magnitude;
+            if (len < 0.4f) return true;
+            return !Physics.Raycast(from, d / len, len - 0.35f, Layers.World, QueryTriggerInteraction.Ignore);
+        }
+
+        void ReactToNoise(Vector3 pos)
+        {
+            if (_state == State.Alerted && _seeing) return;
             // the closest walkable spot next to the noise
             Vector3 goal = pos;
             if (NavMesh.SamplePosition(pos, out var hit, 3f, NavMesh.AllAreas)) goal = hit.position;

@@ -245,8 +245,8 @@ namespace Athi
         void LateUpdate()
         {
             if (_holder == null || _holder.Body == null) return;
-            // upright in the right hand
-            Quaternion rot = Quaternion.Euler(0, _holder.ViewYaw, 0) * Quaternion.Euler(-10f, 0, 8f);
+            // in the right hand, tilting with it as the holder looks up and down
+            Quaternion rot = _holder.Body.HeldRotation;
             Vector3 pos = _holder.Body.RightPalm + Vector3.up * 0.01f;
             transform.SetPositionAndRotation(pos, rot);
             if (_rb != null && _rb.isKinematic) _rb.position = pos;

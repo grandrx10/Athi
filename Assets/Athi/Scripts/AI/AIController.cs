@@ -11,8 +11,8 @@ namespace Athi
     ///            Every hackable device in view has a marker (circle + icon); hover it (or the device) to highlight,
     ///            left click to hack it.
     ///   Transit: the view zooms along a curve to the device, leaving 0s/1s and red afterimages.
-    ///   Possess: first person through the device with a free cursor. Push the mouse against a screen edge to turn
-    ///            that way (or hold right mouse to drag the view). Click another device's marker to jump to it.
+    ///   Possess: first person through the device: the mouse is locked in the middle and turns the view. Aim the
+    ///            crosshair at another device (or its marker) and click to jump to it.
     ///            R returns to the human (also mid-zoom).
     ///   Devices that aren't possessable (vending machines) are triggered on the spot instead of zoomed into.
     /// </summary>
@@ -20,10 +20,6 @@ namespace Athi
     {
         public const string Msg = "athi.ai";
 
-        [Tooltip("Turn speed (degrees/second) with the cursor right at the screen edge.")]
-        public float edgeTurnSpeed = 110f;
-        [Tooltip("Width of the edge band that turns the camera, as a fraction of the screen height.")]
-        public float edgeBand = 0.08f;
         [Tooltip("Hover radius of a marker, in pixels at 1080p.")]
         public float markerRadius = 38f;
 
@@ -47,8 +43,8 @@ namespace Athi
         public bool InDevice => _state == State.Possess;
         public Hackable Hovered => _hover;
         /// <summary>Cursor hidden and locked mid-zoom; free (and kept in the window while in a device) otherwise.</summary>
-        public CursorLockMode CursorMode => _state == State.Transit ? CursorLockMode.Locked : _state == State.Possess ? CursorLockMode.Confined : CursorLockMode.None;
-        public bool CursorVisible => _state != State.Transit;
+        public CursorLockMode CursorMode => _state == State.Orbit ? CursorLockMode.None : CursorLockMode.Locked;
+        public bool CursorVisible => _state == State.Orbit;
 
         /// <summary>Devices with an on-screen marker this frame, and where (screen pixels).</summary>
         public readonly List<Hackable> Markers = new();
@@ -130,7 +126,7 @@ namespace Athi
                 case State.Possess: TickPossess(r); break;
             }
             if (_state == State.Transit) { Markers.Clear(); MarkerScreen.Clear(); }
-            HudCursor.Set(_state != State.Transit && _hover != null);
+            HudCursor.Set(_state == State.Orbit && _hover != null); // in a device the crosshair aims
 
             _sendTimer -= dt;
             if (_sendTimer <= 0f) { _sendTimer = 1f / 20f; SendNow(); }
@@ -196,35 +192,18 @@ namespace Athi
             if (_current == null) { BeginTransit(null, true); return; }
             if (r) { BeginTransit(null, true); return; }
 
-            // turn by pushing the cursor against an edge of the screen (or drag with right mouse)
-            bool inWindow = MouseInWindow() && Application.isFocused;
-            if (Inp.RightHeld) _current.Control(Inp.LookDelta);
-            else if (inWindow) _current.Control(EdgeTurn() * (edgeTurnSpeed * Time.deltaTime));
+            // classic first person: the cursor is locked in the middle, moving the mouse turns the view
+            bool locked = Cursor.lockState == CursorLockMode.Locked;
+            if (locked) _current.Control(Inp.LookDelta);
 
             var vp = _current.ViewPoint;
             _cam.transform.SetPositionAndRotation(vp.position, vp.rotation);
             _cam.fieldOfView = _current.ViewFov;
 
+            // aim with the crosshair (the middle of the screen)
             UpdateMarkers(_current);
-            UpdateHover(inWindow && !Inp.RightHeld, _current);
+            UpdateHover(locked, _current, new Vector2(Screen.width * 0.5f, Screen.height * 0.5f));
             if (_hover != null && Inp.LeftDown) Hack(_hover);
-        }
-
-        /// <summary>-1..1 per axis: how far into the edge band the cursor is (0 in the middle of the screen).</summary>
-        Vector2 EdgeTurn()
-        {
-            if (Inp.Blocked) return Vector2.zero;
-            Vector2 m = Inp.MousePosition;
-            float band = Mathf.Max(8f, Screen.height * edgeBand);
-            float x = 0f, y = 0f;
-            if (m.x < band) x = -(1f - m.x / band);
-            else if (m.x > Screen.width - band) x = (m.x - (Screen.width - band)) / band;
-            if (m.y < band) y = -(1f - m.y / band);
-            else if (m.y > Screen.height - band) y = (m.y - (Screen.height - band)) / band;
-            // ease in, so the band's inner part is gentle
-            x = Mathf.Sign(x) * Mathf.Clamp01(x * x);
-            y = Mathf.Sign(y) * Mathf.Clamp01(y * y);
-            return new Vector2(x, y);
         }
 
         /// <summary>Click on a device: zoom into it, or trigger it from here.</summary>
@@ -356,12 +335,12 @@ namespace Athi
         }
 
         /// <summary>Hovered device: the marker under the cursor, else the device the cursor is on.</summary>
-        void UpdateHover(bool canHover, Hackable exclude)
+        void UpdateHover(bool canHover, Hackable exclude, Vector2? point = null)
         {
             Hackable found = null;
             if (canHover)
             {
-                Vector2 m = Inp.MousePosition;
+                Vector2 m = point ?? Inp.MousePosition;
                 float r = markerRadius * Screen.height / 1080f;
                 float best = r * r;
                 for (int i = 0; i < Markers.Count; i++)
