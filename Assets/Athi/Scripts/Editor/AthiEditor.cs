@@ -162,7 +162,9 @@ namespace Athi.EditorTools
                 PingPlayerPrefab();
                 return;
             }
-            if (CreatePlayerPrefab()) PingPlayerPrefab();
+            if (!CreatePlayerPrefab()) return;
+            SetupMainCharacter(true); // the fellas placeholder -> the main character
+            PingPlayerPrefab();
         }
 
         /// <summary>Moves values saved in the prefab from older defaults to the current ones (leaves your own tweaks alone).</summary>
@@ -182,16 +184,11 @@ namespace Athi.EditorTools
 
         // ------------------------------------------------------------------ main character model
 
-        const string MainModelPath = "Assets/Athi/Resources/Prefabs/girlll (1).fbx";
-        const string MainMatDir = "Assets/Athi/Resources/Prefabs/Materials";
-        const string MainBodyMatPath = MainMatDir + "/body.mat";
-        const string MainHeadMatPath = MainMatDir + "/head.mat";
-        const string MainBodyTexPath = "Assets/Athi/Resources/Prefabs/body.png";
-        const string MainHeadTexPath = "Assets/Athi/Resources/Prefabs/head.png";
+        const string MainModelPath = "Assets/Athi/Resources/Prefabs/baddiePrefab.prefab";
         const string MainModelName = "MainCharacter";
         const float MainModelScale = 0.3f;
         /// <summary>Bump to redo the automatic setup of the player prefab once (stored in HumanBody.modelSetupVersion).</summary>
-        const int MainSetupVersion = 4;
+        const int MainSetupVersion = 5;
         const float FeetBelowHips = 0.945f; // the player's root is at the hips (see HumanPlayer.ConfigureController)
 
         [MenuItem("Athi/Rebuild Main Character Model")]
@@ -201,18 +198,17 @@ namespace Athi.EditorTools
         }
 
         /// <summary>
-        /// Puts the main character (girlll) under the player prefab's "PlayerModel" at 0.3 scale, standing on the
-        /// bottom of the capsule and facing +Z, with the body / head textures on toon materials. The model's own
-        /// Animator is removed: HumanBody poses the bones procedurally. Runs once by itself; the menu item redoes it.
+        /// Puts the main character (baddiePrefab, with its own materials and hidden parts) under the player prefab's
+        /// "PlayerModel" at 0.3 scale, standing on the bottom of the capsule and facing +Z. The model's own Animator is
+        /// removed: HumanBody poses the bones procedurally. Runs once by itself; the menu item redoes it.
         /// </summary>
         static bool SetupMainCharacter(bool force)
         {
-            var fbx = AssetDatabase.LoadAssetAtPath<GameObject>(MainModelPath);
-            var toon = Shader.Find("Athi/Toon");
-            if (fbx == null || toon == null || !File.Exists(PlayerPrefabPath))
+            var source = AssetDatabase.LoadAssetAtPath<GameObject>(MainModelPath);
+            if (source == null || !File.Exists(PlayerPrefabPath))
             {
-                Debug.LogWarning($"[Athi] Main character setup skipped: model {(fbx != null ? "ok" : "missing")}, " +
-                                 $"toon shader {(toon != null ? "ok" : "missing")}, prefab {(File.Exists(PlayerPrefabPath) ? "ok" : "missing")}.");
+                Debug.LogWarning($"[Athi] Main character setup skipped: model {(source != null ? "ok" : "missing")}, " +
+                                 $"prefab {(File.Exists(PlayerPrefabPath) ? "ok" : "missing")}.");
                 return false;
             }
             if (!force)
@@ -228,18 +224,21 @@ namespace Athi.EditorTools
             try
             {
                 var modelRoot = root.transform.Find("PlayerModel");
-                if (!force && modelRoot != null && modelRoot.Find(MainModelName) != null) return false;
-
-                // the first person body cuts the head out of the meshes, which needs them readable
-                var importer = (ModelImporter)AssetImporter.GetAtPath(MainModelPath);
-                if (importer != null && !importer.isReadable)
-                {
-                    importer.isReadable = true;
-                    importer.SaveAndReimport();
-                    fbx = AssetDatabase.LoadAssetAtPath<GameObject>(MainModelPath);
-                }
-                var bodyMat = SetupMainMaterial(MainBodyMatPath, MainBodyTexPath, toon, false);
-                var headMat = SetupMainMaterial(MainHeadMatPath, MainHeadTexPath, toon, false); // no clip: the face skin samples transparent texels
+                // the first person body cuts the head out of the meshes, which needs them readable (in the FBX they come from)
+                var meshFiles = new HashSet<string>();
+                foreach (var smr in source.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+                    if (smr.sharedMesh != null) meshFiles.Add(AssetDatabase.GetAssetPath(smr.sharedMesh));
+                foreach (var mf in source.GetComponentsInChildren<MeshFilter>(true))
+                    if (mf.sharedMesh != null) meshFiles.Add(AssetDatabase.GetAssetPath(mf.sharedMesh));
+                bool reimported = false;
+                foreach (var path in meshFiles)
+                    if (AssetImporter.GetAtPath(path) is ModelImporter importer && !importer.isReadable)
+                    {
+                        importer.isReadable = true;
+                        importer.SaveAndReimport();
+                        reimported = true;
+                    }
+                if (reimported) source = AssetDatabase.LoadAssetAtPath<GameObject>(MainModelPath);
 
                 if (modelRoot == null)
                 {
@@ -251,7 +250,7 @@ namespace Athi.EditorTools
                 modelRoot.localRotation = Quaternion.identity;
                 modelRoot.localScale = Vector3.one;
 
-                var inst = (GameObject)PrefabUtility.InstantiatePrefab(fbx, modelRoot);
+                var inst = (GameObject)PrefabUtility.InstantiatePrefab(source, modelRoot);
                 PrefabUtility.UnpackPrefabInstance(inst, PrefabUnpackMode.Completely, InteractionMode.AutomatedAction);
                 inst.name = MainModelName;
                 var t = inst.transform;
@@ -264,19 +263,6 @@ namespace Athi.EditorTools
                 foreach (var a in inst.GetComponentsInChildren<Animation>(true)) Object.DestroyImmediate(a);
                 // the FBX's default pose isn't the T-pose the mesh was skinned in: HumanBody's rest pose should be
                 RestoreBindPose(inst, false);
-
-                // body texture on the body, head texture on everything else (face, hair, eyes...)
-                foreach (var r in inst.GetComponentsInChildren<Renderer>(true))
-                {
-                    var mats = r.sharedMaterials;
-                    // some parts (the face skin, "Cube.002") come out of the FBX with no material slot at all
-                    var rm = r is SkinnedMeshRenderer rs ? rs.sharedMesh : r.GetComponent<MeshFilter>()?.sharedMesh;
-                    if (mats.Length == 0 && rm != null) mats = new Material[Mathf.Max(1, rm.subMeshCount)];
-                    if (mats.Length == 0) continue;
-                    var mat = r.name.StartsWith("body", System.StringComparison.OrdinalIgnoreCase) ? bodyMat : headMat;
-                    for (int i = 0; i < mats.Length; i++) mats[i] = mat;
-                    r.sharedMaterials = mats;
-                }
 
                 var bones = new Dictionary<string, Transform>();
                 foreach (var b in inst.GetComponentsInChildren<Transform>(true))
@@ -419,37 +405,6 @@ namespace Athi.EditorTools
 
         [MenuItem("Athi/Reset Selected To T-Pose", true)]
         static bool ResetSelectedToBindPoseValid() => Selection.gameObjects.Length > 0;
-
-        /// <summary>The main character's material on the Athi toon shader with its texture as the base map (first time only).</summary>
-        static Material SetupMainMaterial(string path, string texPath, Shader toon, bool alphaClip)
-        {
-            // the head material was saved as "hea.mat"
-            string old = MainMatDir + "/hea.mat";
-            if (path == MainHeadMatPath && !File.Exists(path) && File.Exists(old)) AssetDatabase.RenameAsset(old, "head");
-
-            var m = AssetDatabase.LoadAssetAtPath<Material>(path);
-            if (m == null)
-            {
-                m = new Material(toon);
-                AssetDatabase.CreateAsset(m, path);
-            }
-            if (m.shader == toon) return m; // already set up: keep any tweaks
-
-            var tex = AssetDatabase.LoadAssetAtPath<Texture2D>(texPath);
-            m.shader = toon;
-            m.SetTexture("_BaseMap", tex);
-            m.SetColor("_BaseColor", Color.white);
-            m.SetColor("_EmissionColor", Color.black); // the body had its texture in emission on a black base
-            if (m.HasProperty("_EmissionMap")) m.SetTexture("_EmissionMap", null);
-            m.DisableKeyword("_EMISSION");
-            m.SetFloat("_Cull", (float)UnityEngine.Rendering.CullMode.Off);
-            m.SetFloat("_AlphaClip", alphaClip ? 1f : 0f);
-            m.SetFloat("_Cutoff", 0.5f);
-            if (alphaClip) m.EnableKeyword("_ALPHATEST_ON");
-            else m.DisableKeyword("_ALPHATEST_ON");
-            EditorUtility.SetDirty(m);
-            return m;
-        }
 
         static void PingPlayerPrefab()
         {
