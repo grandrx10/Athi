@@ -14,7 +14,10 @@ namespace Athi
     ///   Possess: first person through the device: the mouse is locked in the middle and turns the view. Aim the
     ///            crosshair at another device (or its marker) and click to jump to it.
     ///            R returns to the human (also mid-zoom).
-    ///   Devices that aren't possessable (vending machines) are triggered on the spot instead of zoomed into.
+    ///   Devices that aren't possessable (vending machines, doors) are triggered on the spot instead of zoomed into.
+    ///   A device with several hacks (a door: open/close, lock) shows one marker per hack, side by side.
+    ///   Devices behind walls within xrayRange show a faded marker that can't be clicked.
+    ///   Vehicles (the forklift) are possessed in third person: WASD drives, E / Q raise / lower.
     /// </summary>
     public class AIController : MonoBehaviour
     {
@@ -22,6 +25,10 @@ namespace Athi
 
         [Tooltip("Hover radius of a marker, in pixels at 1080p.")]
         public float markerRadius = 38f;
+        [Tooltip("Devices behind walls still show a faded marker (that can't be clicked) this close to the AI's view.")]
+        public float xrayRange = 25f;
+        /// <summary>Distance between the markers of a device with several hacks, in pixels at 1080p (before distance scaling).</summary>
+        public const float ActionSpacing = 66f;
 
         enum State { Orbit, Transit, Possess }
 
@@ -32,6 +39,7 @@ namespace Athi
         float _sinceManualOrbit = 10f;
 
         Hackable _hover, _current, _target;
+        int _hoverAction;
         Vector3 _from, _ctrl;
         Quaternion _fromRot;
         float _fromFov, _t, _dur;
@@ -42,6 +50,8 @@ namespace Athi
         public bool HoveringDevice => _hover != null;
         public bool InDevice => _state == State.Possess;
         public Hackable Hovered => _hover;
+        /// <summary>Which of the hovered device's hacks is under the cursor.</summary>
+        public int HoveredAction => _hoverAction;
         /// <summary>Cursor hidden and locked mid-zoom; free (and kept in the window while in a device) otherwise.</summary>
         public CursorLockMode CursorMode => _state == State.Orbit ? CursorLockMode.None : CursorLockMode.Locked;
         public bool CursorVisible => _state == State.Orbit;
@@ -49,6 +59,10 @@ namespace Athi
         /// <summary>Devices with an on-screen marker this frame, and where (screen pixels).</summary>
         public readonly List<Hackable> Markers = new();
         public readonly List<Vector2> MarkerScreen = new();
+        /// <summary>Which hack each marker is (devices with several hacks have one marker per hack).</summary>
+        public readonly List<int> MarkerAction = new();
+        /// <summary>Behind a wall: drawn faded, can't be clicked.</summary>
+        public readonly List<bool> MarkerOccluded = new();
         public bool ShowMarkers => Active && _state != State.Transit;
 
         public void Begin(HumanPlayer human, Camera cam)
@@ -76,15 +90,18 @@ namespace Athi
                 else Arrive();
             }
             SetHover(null);
-            Markers.Clear();
-            MarkerScreen.Clear();
+            ClearMarkers();
             HudCursor.Set(false);
             ScreenFx.Hack = 0f;
             ScreenFx.CamTarget = 0f;
             Active = false;
             Suspended = true;
-            // the human can see the device the AI is parked in
-            if (_current != null) _current.SetOwnModelVisible(true);
+            // the human can see the device the AI is parked in (and a parked forklift stops)
+            if (_current != null)
+            {
+                _current.SetOwnModelVisible(true);
+                _current.Drive(Vector2.zero, 0f);
+            }
         }
 
         public void Resume()
@@ -95,7 +112,7 @@ namespace Athi
             if (_state == State.Possess && _current != null)
             {
                 ScreenFx.CamTarget = 1f;
-                _current.SetOwnModelVisible(false); // looking through it again
+                if (_current.HideModelWhenPossessed) _current.SetOwnModelVisible(false); // looking through it again
             }
         }
 
@@ -125,7 +142,7 @@ namespace Athi
                 case State.Transit: TickTransit(dt, r); break;
                 case State.Possess: TickPossess(r); break;
             }
-            if (_state == State.Transit) { Markers.Clear(); MarkerScreen.Clear(); }
+            if (_state == State.Transit) ClearMarkers();
             HudCursor.Set(_state == State.Orbit && _hover != null); // in a device the crosshair aims
 
             _sendTimer -= dt;
@@ -160,7 +177,7 @@ namespace Athi
             bool canHover = !Inp.RightHeld && MouseInWindow();
             UpdateMarkers(null);
             UpdateHover(canHover, null);
-            if (_hover != null && Inp.LeftDown) Hack(_hover);
+            if (_hover != null && Inp.LeftDown) Hack(_hover, _hoverAction);
         }
 
         void TickTransit(float dt, bool r)
@@ -194,7 +211,13 @@ namespace Athi
 
             // classic first person: the cursor is locked in the middle, moving the mouse turns the view
             bool locked = Cursor.lockState == CursorLockMode.Locked;
-            if (locked) _current.Control(Inp.LookDelta);
+            if (locked)
+            {
+                _current.Control(Inp.LookDelta);
+                // vehicles: WASD to drive, E / Q up and down
+                _current.Drive(Inp.Move, (Inp.Held(Key.E) ? 1f : 0f) - (Inp.Held(Key.Q) ? 1f : 0f));
+            }
+            else _current.Drive(Vector2.zero, 0f);
 
             var vp = _current.ViewPoint;
             _cam.transform.SetPositionAndRotation(vp.position, vp.rotation);
@@ -203,18 +226,18 @@ namespace Athi
             // aim with the crosshair (the middle of the screen)
             UpdateMarkers(_current);
             UpdateHover(locked, _current, new Vector2(Screen.width * 0.5f, Screen.height * 0.5f));
-            if (_hover != null && Inp.LeftDown) Hack(_hover);
+            if (_hover != null && Inp.LeftDown) Hack(_hover, _hoverAction);
         }
 
-        /// <summary>Click on a device: zoom into it, or trigger it from here.</summary>
-        void Hack(Hackable h)
+        /// <summary>Click on a device: zoom into it, or trigger it (hack number 'action') from here.</summary>
+        void Hack(Hackable h, int action)
         {
             if (h.Possessable)
             {
                 BeginTransit(h, false);
                 return;
             }
-            if (!h.Available) return;
+            if (!h.ActionAvailable(action)) return;
             // a burst of data flies from the AI's eye to the device, which goes off
             Vector3 from = _cam.transform.position, to = h.MarkerPoint;
             float dist = Vector3.Distance(from, to);
@@ -222,7 +245,7 @@ namespace Athi
             DataTrail.Spawn(from, ctrl, to, Mathf.Clamp(0.3f + dist * 0.02f, 0.35f, 0.8f), broadcast: true);
             ScreenFx.Burst(0.2f);
             h.Flash();
-            h.RequestActivate();
+            h.RequestActivate(action);
         }
 
         // ------------------------------------------------------------------ transitions
@@ -270,7 +293,7 @@ namespace Athi
             _target = null;
             _current.Possessed = true;
             if (_current is HackableCamera hc) hc.LocallyControlled = true;
-            _current.SetOwnModelVisible(false);
+            if (_current.HideModelWhenPossessed) _current.SetOwnModelVisible(false);
             ScreenFx.CamTarget = 1f;
             _state = State.Possess;
             SendNow();
@@ -279,6 +302,7 @@ namespace Athi
         static void Release(Hackable h)
         {
             if (h == null) return;
+            h.Drive(Vector2.zero, 0f);
             h.Possessed = false;
             if (h is HackableCamera hc) hc.LocallyControlled = false;
             h.SetOwnModelVisible(true);
@@ -299,21 +323,43 @@ namespace Athi
 
         readonly RaycastHit[] _hits = new RaycastHit[16];
 
-        /// <summary>Finds every device in front of the camera that isn't hidden behind something.</summary>
-        void UpdateMarkers(Hackable exclude)
+        void ClearMarkers()
         {
             Markers.Clear();
             MarkerScreen.Clear();
+            MarkerAction.Clear();
+            MarkerOccluded.Clear();
+        }
+
+        /// <summary>Marker size from distance (the HUD draws them at this scale too).</summary>
+        public static float MarkerScale(float dist) => Mathf.Lerp(1f, 0.7f, Mathf.InverseLerp(6f, 40f, dist));
+
+        /// <summary>
+        /// Finds every device in front of the camera. Ones hidden behind something are still listed (faded, not
+        /// clickable) when they're within xrayRange. A device with several hacks gets a marker per hack, side by side.
+        /// </summary>
+        void UpdateMarkers(Hackable exclude)
+        {
+            ClearMarkers();
             Vector3 eye = _cam.transform.position;
+            float px = Screen.height / 1080f;
             foreach (var h in Hackable.All)
             {
                 if (h == null || h == exclude) continue;
                 Vector3 p = h.MarkerPoint;
                 Vector3 sp = _cam.WorldToScreenPoint(p);
                 if (sp.z < 0.2f || sp.x < 0 || sp.y < 0 || sp.x > Screen.width || sp.y > Screen.height) continue;
-                if (Blocked(eye, p, h, exclude)) continue;
-                Markers.Add(h);
-                MarkerScreen.Add(new Vector2(sp.x, sp.y));
+                bool occluded = Blocked(eye, p, h, exclude);
+                if (occluded && sp.z > xrayRange) continue;
+                int n = Mathf.Max(1, h.ActionCount);
+                float spacing = ActionSpacing * px * MarkerScale(sp.z);
+                for (int a = 0; a < n; a++)
+                {
+                    Markers.Add(h);
+                    MarkerScreen.Add(new Vector2(sp.x + (a - (n - 1) * 0.5f) * spacing, sp.y));
+                    MarkerAction.Add(a);
+                    MarkerOccluded.Add(occluded);
+                }
             }
         }
 
@@ -338,6 +384,7 @@ namespace Athi
         void UpdateHover(bool canHover, Hackable exclude, Vector2? point = null)
         {
             Hackable found = null;
+            int action = 0;
             if (canHover)
             {
                 Vector2 m = point ?? Inp.MousePosition;
@@ -345,8 +392,9 @@ namespace Athi
                 float best = r * r;
                 for (int i = 0; i < Markers.Count; i++)
                 {
+                    if (MarkerOccluded[i]) continue; // seen through a wall: can't be hacked from here
                     float d2 = (MarkerScreen[i] - m).sqrMagnitude;
-                    if (d2 <= best) { best = d2; found = Markers[i]; }
+                    if (d2 <= best) { best = d2; found = Markers[i]; action = MarkerAction[i]; }
                 }
                 if (found == null)
                 {
@@ -364,11 +412,12 @@ namespace Athi
                     if (found == exclude) found = null;
                 }
             }
-            SetHover(found);
+            SetHover(found, action);
         }
 
-        void SetHover(Hackable h)
+        void SetHover(Hackable h, int action = 0)
         {
+            _hoverAction = h != null ? action : 0;
             if (h == _hover) return;
             if (_hover != null) _hover.Highlight(false);
             _hover = h;
@@ -387,26 +436,28 @@ namespace Athi
         {
             if (!Net.Online) return;
             int id = _current != null ? _current.Id : -1;
-            float a = 0, b = 0;
-            _current?.GetControlState(out a, out b);
-            using var w = Net.Writer(16);
+            float a = 0, b = 0, c = 0;
+            _current?.GetControlState(out a, out b, out c);
+            using var w = Net.Writer(20);
             w.WriteValueSafe(id);
             w.WriteValueSafe(a);
             w.WriteValueSafe(b);
+            w.WriteValueSafe(c);
             Net.Send(Msg, w, reliable: false);
         }
 
-        /// <summary>On the human's machine: show which device the AI is in and where it's looking.</summary>
+        /// <summary>On the human's machine: show which device the AI is in and where it's looking (or how it's driving).</summary>
         public static void Receive(FastBufferReader r)
         {
             r.ReadValueSafe(out int id);
             r.ReadValueSafe(out float a);
             r.ReadValueSafe(out float b);
+            r.ReadValueSafe(out float c);
             foreach (var h in Hackable.All)
             {
                 bool mine = h.Id == id;
                 h.Possessed = mine;
-                if (mine) h.SetControlState(a, b);
+                if (mine) h.SetControlState(a, b, c);
             }
         }
     }

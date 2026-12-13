@@ -567,6 +567,27 @@ namespace Athi.EditorTools
             EditorSceneManager.MarkSceneDirty(go.scene);
         }
 
+        [MenuItem("Athi/Add Stone")]
+        static void AddStone()
+        {
+            var go = new GameObject("Stone");
+            Place(go.transform, 0.97f); // root at the hips, like the guard's
+            var sv = SceneView.lastActiveSceneView;
+            if (sv != null)
+            {
+                // face the scene camera
+                Vector3 f = -(sv.rotation * Vector3.forward);
+                f.y = 0;
+                if (f.sqrMagnitude > 0.01f) go.transform.rotation = Quaternion.LookRotation(f.normalized);
+            }
+            go.AddComponent<Stone>();
+            var lvl = Object.FindAnyObjectByType<AthiLevel>();
+            if (lvl != null) go.transform.SetParent(lvl.transform, true);
+            Undo.RegisterCreatedObjectUndo(go, "Add Stone");
+            Selection.activeGameObject = go;
+            EditorSceneManager.MarkSceneDirty(go.scene);
+        }
+
         const string SightMenu = "Athi/Guards/Show Sight Range";
         const string HearingMenu = "Athi/Guards/Show Hearing Range";
         const string SightPref = "Athi.GuardSightGizmo";
@@ -610,6 +631,54 @@ namespace Athi.EditorTools
 
         [MenuItem("Athi/Make Selected Vending Machine", true)]
         static bool MakeVendingValid() => Selection.gameObjects.Length > 0;
+
+        [MenuItem("Athi/Make Selected Door")]
+        static void MakeDoor()
+        {
+            int n = 0;
+            foreach (var go in Selection.gameObjects)
+            {
+                if (go.GetComponent<Hackable>() != null) continue;
+                Undo.AddComponent<Door>(go);
+                n++;
+            }
+            Debug.Log($"[Athi] {n} door(s) set up. Panels: children with \"door\" in their name; light: a child with \"glow\" in its name.");
+        }
+
+        [MenuItem("Athi/Make Selected Door", true)]
+        static bool MakeDoorValid() => Selection.gameObjects.Length > 0;
+
+        [MenuItem("Athi/Make Selected Forklift")]
+        static void MakeForklift()
+        {
+            int n = 0;
+            foreach (var go in Selection.gameObjects)
+            {
+                if (go.GetComponent<Hackable>() != null) continue;
+                Undo.AddComponent<Forklift>(go);
+                n++;
+            }
+            Debug.Log($"[Athi] {n} forklift(s) set up. Forks: children called \"LiftLegs\" or \"Fork...\" (or set 'fork'). Front = blue axis.");
+        }
+
+        [MenuItem("Athi/Make Selected Bridge Pad")]
+        static void MakeBridgePad()
+        {
+            int n = 0;
+            foreach (var go in Selection.gameObjects)
+            {
+                if (go.GetComponent<Hackable>() != null) continue;
+                Undo.AddComponent<BridgePad>(go);
+                n++;
+            }
+            Debug.Log($"[Athi] {n} bridge pad(s) set up. Model it lying flat; a \"Hinge\" child marks the edge it swings about.");
+        }
+
+        [MenuItem("Athi/Make Selected Bridge Pad", true)]
+        static bool MakeBridgePadValid() => Selection.gameObjects.Length > 0;
+
+        [MenuItem("Athi/Make Selected Forklift", true)]
+        static bool MakeForkliftValid() => Selection.gameObjects.Length > 0;
 
         [MenuItem("Athi/Add Spawn Point")]
         static void AddSpawn()

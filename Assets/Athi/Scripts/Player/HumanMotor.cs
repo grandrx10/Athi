@@ -6,7 +6,8 @@ namespace Athi
     /// <summary>
     /// First-person movement for the human (runs only on the human's machine).
     ///   Walk: WASD, Shift sprint, Space jump, C / Ctrl toggles crouch (jumping stands you up).
-    ///   Ledges: jump at a block edge to grab it automatically (or Space when one is in reach from the ground).
+    ///   Ledges: grabbed automatically: jump or fall at an edge, or walk into one in reach from the ground
+    ///           (a pushable block's top from the ground takes Space, so walking up to push it doesn't grab it).
     ///           While hanging: A/D shimmy along the edge (hand over hand), W pull up, S drop, Space launch the
     ///           way you're looking. The camera can turn a full 360.
     ///   Push: E on a Pushable block to grab it, W pushes it forward, E again lets go.
@@ -55,9 +56,10 @@ namespace Athi
         /// <summary>A cola can E would pick up (for the HUD).</summary>
         public ColaCan CanCandidate { get; private set; }
         public bool Crouched => _crouch;
-        /// <summary>A ledge is in reach: press Space to grab it at GrabPoint (for the HUD marker).</summary>
+        /// <summary>A ledge is in reach from the ground, at GrabPoint (for the HUD marker).</summary>
         public bool CanGrab { get; private set; }
         public Vector3 GrabPoint { get; private set; }
+        bool _grabIsBlock; // the ledge FindGrab found is the top of a pushable block
 
         HumanPlayer _p;
         CharacterController _cc;
@@ -142,6 +144,7 @@ namespace Athi
             _p.HandWeight = 0f;
             CanGrab = false;
             CanCandidate = null;
+            if (_mode == HumanMode.Ground || _mode == HumanMode.Push || (_mode == HumanMode.Air && _vel.y <= 0.5f)) RidePlatform();
             switch (_mode)
             {
                 case HumanMode.Ground:
@@ -202,12 +205,15 @@ namespace Athi
             else if (_crouch && (!crouchHeld || jump) && CanStand()) SetCrouch(false);
             if (_crouch) jump = false;
 
-            // ---- ledges: grabbed automatically when you jump / fall at one, or with Space from the ground ----
+            // ---- ledges: grabbed automatically when you jump / fall at one, or walk into one in reach from the ground.
+            // Pushable blocks need Space from the ground (walking into one is how you line up a push) ----
             _regrab -= dt;
             Vector3 grabEdge = default, grabN = default;
             CanGrab = !_crouch && _regrab <= 0f && FindGrab(out grabEdge, out grabN);
             GrabPoint = CanGrab && grounded ? grabEdge : default;
-            if (CanGrab && (jump || !grounded))
+            Vector3 toward = Quaternion.Euler(0, _yaw, 0) * new Vector3(mv.x, 0, mv.y);
+            bool walkingInto = CanGrab && !_grabIsBlock && toward.sqrMagnitude > 0.1f && Vector3.Dot(toward.normalized, -grabN) > 0.5f;
+            if (CanGrab && (jump || !grounded || walkingInto))
             {
                 CanGrab = false;
                 EnterHang(grabEdge, grabN);
@@ -275,6 +281,29 @@ namespace Athi
             if (_mode == HumanMode.Ground && ePress) TryStartPush();
         }
 
+        // ------------------------------------------------------------------ moving platforms
+
+        /// <summary>Standing on something that moves (the forklift): go along with it, and turn with it.</summary>
+        void RidePlatform()
+        {
+            if (!_cc.enabled) return;
+            float r = _cc.radius * 0.9f;
+            Vector3 o = transform.position + Vector3.up * (-FeetBelowHips + r + 0.05f);
+            if (!Physics.SphereCast(o, r, Vector3.down, out var hit, 0.25f, Layers.World, NoTriggers)) return;
+            var plat = hit.collider.GetComponentInParent<Rideable>();
+            if (plat == null) return;
+            Vector3 p = transform.position;
+            Vector3 d = plat.Carry(p) - p;
+            float turn = plat.YawDelta;
+            if (d.sqrMagnitude > 1e-8f) _cc.Move(d);
+            if (Mathf.Abs(turn) > 1e-4f)
+            {
+                _yaw = Mathf.Repeat(_yaw + turn, 360f);
+                _bodyYaw += turn;
+                if (_mode == HumanMode.Push) _faceN = Quaternion.Euler(0, turn, 0) * _faceN;
+            }
+        }
+
         // ------------------------------------------------------------------ crouch
 
         const float StandHeight = 1.95f;
@@ -332,6 +361,7 @@ namespace Athi
 
             if (CapsuleBlocked(HangPos(edge, wn), 0.3f)) return false;
             n = wn;
+            _grabIsBlock = pb != null;
             return true;
         }
 

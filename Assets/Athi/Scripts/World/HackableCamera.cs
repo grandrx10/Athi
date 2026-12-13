@@ -66,8 +66,8 @@ namespace Athi
             _netPitch = _pitch;
         }
 
-        public override void SetControlState(float a, float b) { _netYaw = a; _netPitch = b; }
-        public override void GetControlState(out float a, out float b) { a = _yaw; b = _pitch; }
+        public override void SetControlState(float a, float b, float c) { _netYaw = a; _netPitch = b; }
+        public override void GetControlState(out float a, out float b, out float c) { a = _yaw; b = _pitch; c = 0; }
 
         public bool LocallyControlled { get; set; }
 

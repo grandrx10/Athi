@@ -188,6 +188,7 @@ namespace Athi
             if (Motor != null) Motor.Teleport(sp.position, sp.eulerAngles.y);
             Health = MaxHealth;
             Guard.ResetAll();
+            Stone.ResetAll();
             ScreenFx.Burst(0.6f);
         }
 

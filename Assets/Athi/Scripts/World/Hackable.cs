@@ -24,8 +24,12 @@ namespace Athi
         /// <summary>Called on the AI's machine each frame while possessed, with the mouse delta (degrees).</summary>
         public virtual void Control(Vector2 look) { }
         /// <summary>Remote control state (the human's machine sees the device move).</summary>
-        public virtual void SetControlState(float a, float b) { }
-        public virtual void GetControlState(out float a, out float b) { a = b = 0; }
+        public virtual void SetControlState(float a, float b, float c) { }
+        public virtual void GetControlState(out float a, out float b, out float c) { a = b = c = 0; }
+        /// <summary>Called on the AI's machine each frame while possessed: WASD, and E (+1) / Q (-1). Vehicles drive with it.</summary>
+        public virtual void Drive(Vector2 move, float lift) { }
+        /// <summary>Hide the model on the AI's screen while inside it (a camera lens). False for third-person devices.</summary>
+        public virtual bool HideModelWhenPossessed => true;
         public virtual float ViewFov => 70f;
 
         /// <summary>True: the AI moves into it. False: clicking it just triggers Activate().</summary>
@@ -41,20 +45,30 @@ namespace Athi
         /// <summary>Non-possessable devices: do the thing. Runs on the human's machine (it simulates the world).</summary>
         public virtual void Activate() { }
 
+        // ---- several hacks on one device (a door: open/close and lock): each gets its own marker, side by side
+        public virtual int ActionCount => 1;
+        public virtual Sprite ActionIcon(int action) => Icon;
+        public virtual bool ActionAvailable(int action) => Available;
+        public virtual float ActionCooldown01(int action) => Cooldown01;
+        /// <summary>Do hack number 'action'. Runs on the human's machine.</summary>
+        public virtual void Activate(int action) => Activate();
+
         /// <summary>From the AI: trigger this device here or on the human's machine.</summary>
-        public void RequestActivate()
+        public void RequestActivate(int action = 0)
         {
-            if (Game.I == null || Game.I.HumanAuthority) { Activate(); return; }
+            if (Game.I == null || Game.I.HumanAuthority) { Activate(action); return; }
             using var w = Net.Writer(8);
             w.WriteValueSafe(Id);
+            w.WriteValueSafe((byte)action);
             Net.Send(ActivateMsg, w);
         }
 
         public static void ReceiveActivate(FastBufferReader r)
         {
             r.ReadValueSafe(out int id);
+            r.ReadValueSafe(out byte action);
             if (Game.I != null && !Game.I.HumanAuthority) return;
-            Find(id)?.Activate();
+            Find(id)?.Activate(action);
         }
 
         /// <summary>World bounds of everything drawn for this device.</summary>

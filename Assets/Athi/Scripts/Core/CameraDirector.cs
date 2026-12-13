@@ -39,6 +39,13 @@ namespace Athi
             else g.AI.Tick(dt);
         }
 
+        /// <summary>The vertical field of view of the human's eyes (what their screen shows).</summary>
+        public static float HumanVerticalFov(Camera cam, float aspect)
+        {
+            var d = cam != null ? cam.GetComponent<CameraDirector>() : null;
+            return HorizontalToVertical(d != null ? d.humanFov : 90f, aspect);
+        }
+
         static float HorizontalToVertical(float hFov, float aspect)
         {
             float h = hFov * Mathf.Deg2Rad;

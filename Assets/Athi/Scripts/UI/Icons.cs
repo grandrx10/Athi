@@ -97,6 +97,75 @@ namespace Athi
             return Mathf.Max(Mathf.Min(can, top), -cut);
         });
 
+        static float DoorFrame(Vector2 p)
+        {
+            float frame = Mathf.Abs(Box(p, new Vector2(0, -0.04f), new Vector2(0.64f, 0.8f), 0.05f)) - 0.06f;
+            return Mathf.Max(frame, -0.78f - p.y); // no sill
+        }
+
+        /// <summary>A double door, shut.</summary>
+        public static Sprite DoorClosed => Get("doorclosed", 128, p => Mathf.Min(DoorFrame(p),
+            Mathf.Min(Box(p, new Vector2(-0.26f, -0.12f), new Vector2(0.21f, 0.6f), 0.03f),
+                      Box(p, new Vector2(0.26f, -0.12f), new Vector2(0.21f, 0.6f), 0.03f))));
+
+        /// <summary>A double door, slid open (arrows pointing apart).</summary>
+        public static Sprite DoorOpen => Get("dooropen", 128, p =>
+        {
+            float panels = Mathf.Min(Box(p, new Vector2(-0.46f, -0.12f), new Vector2(0.07f, 0.6f), 0.02f),
+                                     Box(p, new Vector2(0.46f, -0.12f), new Vector2(0.07f, 0.6f), 0.02f));
+            float arrows = Mathf.Min(
+                Mathf.Min(Segment(p, new Vector2(-0.08f, -0.1f), new Vector2(-0.22f, -0.1f)) - 0.05f,
+                          Triangle(p, new Vector2(-0.18f, 0.06f), new Vector2(-0.18f, -0.26f), new Vector2(-0.34f, -0.1f))),
+                Mathf.Min(Segment(p, new Vector2(0.08f, -0.1f), new Vector2(0.22f, -0.1f)) - 0.05f,
+                          Triangle(p, new Vector2(0.18f, 0.06f), new Vector2(0.18f, -0.26f), new Vector2(0.34f, -0.1f))));
+            return Mathf.Min(DoorFrame(p), Mathf.Min(panels, arrows));
+        });
+
+        static float Padlock(Vector2 p, float shackleLift, bool open)
+        {
+            float body = Box(p, new Vector2(0, -0.3f), new Vector2(0.48f, 0.38f), 0.1f);
+            Vector2 c = new(0, 0.22f + shackleLift);
+            float arc = Mathf.Abs(Circle(p, c, 0.28f)) - 0.075f;
+            arc = Mathf.Max(arc, c.y - p.y); // top half
+            float legL = Segment(p, new Vector2(-0.28f, c.y), new Vector2(-0.28f, 0f)) - 0.075f;
+            float legR = Segment(p, new Vector2(0.28f, c.y), new Vector2(0.28f, open ? c.y - 0.12f : 0f)) - 0.075f;
+            float shackle = Mathf.Min(arc, Mathf.Min(legL, legR));
+            float hole = Mathf.Min(Circle(p, new Vector2(0, -0.24f), 0.09f), Box(p, new Vector2(0, -0.4f), new Vector2(0.04f, 0.12f), 0f));
+            return Mathf.Max(Mathf.Min(body, shackle), -hole);
+        }
+
+        /// <summary>A shut padlock (locked).</summary>
+        public static Sprite Lock => Get("lock", 128, p => Padlock(p, 0f, false));
+        /// <summary>An open padlock (unlocked).</summary>
+        public static Sprite Unlock => Get("unlock", 128, p => Padlock(p, 0.2f, true));
+
+        /// <summary>A forklift seen from the side: body, cab, mast and forks.</summary>
+        public static Sprite Forklift => Get("forklift", 128, p =>
+        {
+            float body = Box(p, new Vector2(-0.2f, -0.28f), new Vector2(0.42f, 0.22f), 0.06f);
+            float cab = Mathf.Max(Mathf.Abs(Box(p, new Vector2(-0.24f, 0.2f), new Vector2(0.3f, 0.32f), 0.05f)) - 0.055f, -0.1f - p.y + 0.06f);
+            float mast = Segment(p, new Vector2(0.36f, -0.56f), new Vector2(0.36f, 0.72f)) - 0.06f;
+            float forks = Segment(p, new Vector2(0.36f, -0.6f), new Vector2(0.86f, -0.6f)) - 0.05f;
+            float wheels = Mathf.Min(Circle(p, new Vector2(-0.44f, -0.55f), 0.17f), Circle(p, new Vector2(0.1f, -0.55f), 0.17f));
+            float gap = Mathf.Min(Circle(p, new Vector2(-0.44f, -0.55f), 0.24f), Circle(p, new Vector2(0.1f, -0.55f), 0.24f));
+            float shape = Mathf.Max(Mathf.Min(Mathf.Min(body, cab), Mathf.Min(mast, forks)), -gap);
+            return Mathf.Min(shape, wheels);
+        });
+
+        /// <summary>Bridge pad: a plank on a hinge, with an arrow swinging it up flat.</summary>
+        public static Sprite Bridge => Get("bridge", 128, p =>
+        {
+            Vector2 h = new(-0.55f, 0.05f);
+            float plank = Segment(p, h, new Vector2(0.8f, 0.05f)) - 0.09f;
+            float pin = Circle(p, h, 0.15f);
+            float post = Segment(p, h, new Vector2(-0.55f, -0.85f)) - 0.07f;
+            // arc swinging up from hanging to flat (lower-right quarter round the hinge), arrow head at its end
+            Vector2 q = p - h;
+            float arc = Mathf.Max(Mathf.Abs(q.magnitude - 0.62f) - 0.06f, Mathf.Max(-q.x, q.y + 0.25f));
+            float head = Triangle(p, new Vector2(0.14f, -0.26f), new Vector2(-0.11f, -0.14f), new Vector2(0.1f, 0.0f));
+            return Mathf.Min(Mathf.Min(plank, pin), Mathf.Min(post, Mathf.Min(arc, head)));
+        });
+
         /// <summary>A thick ring (health meter).</summary>
         public static Sprite ThickRing => Get("thickring", 256, p => Mathf.Abs(Circle(p, Vector2.zero, 0.82f)) - 0.13f);
 

@@ -16,6 +16,25 @@ namespace Athi
             foreach (var g in Guard.All) g.Hear(position);
         }
 
+        /// <summary>
+        /// A door was hacked open (through = true: the guard walks to it and on to the other side) or shut (walks up
+        /// to it). Draws only the closest guard that hears it.
+        /// </summary>
+        public static void EmitDoor(Door door, bool through)
+        {
+            if (Game.I != null && !Game.I.HumanAuthority) return;
+            Vector3 p = door.NoisePoint;
+            Guard best = null;
+            float bestD = float.MaxValue;
+            foreach (var g in Guard.All)
+            {
+                if (!g.CanAnswer(p)) continue;
+                float d = (g.transform.position - p).sqrMagnitude;
+                if (d < bestD) { bestD = d; best = g; }
+            }
+            if (best != null) best.HearDoor(door, through);
+        }
+
         /// <summary>The human's own sounds (steps, landing): only guards within <paramref name="radius"/> hear them.</summary>
         public static void EmitPlayer(Vector3 position, float radius)
         {

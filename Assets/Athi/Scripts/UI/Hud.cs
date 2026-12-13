@@ -110,19 +110,21 @@ namespace Athi
                     m.root.gameObject.SetActive(true);
                     m.root.position = new Vector3(ai.MarkerScreen[i].x, ai.MarkerScreen[i].y, 0f);
 
-                    bool hover = h == ai.Hovered;
-                    bool ready = h.Available;
-                    float dist = cam != null ? Vector3.Distance(cam.transform.position, h.MarkerPoint) : 10f;
-                    float size = Mathf.Lerp(1f, 0.7f, Mathf.InverseLerp(6f, 40f, dist)) * (hover ? 1.18f : 1f);
+                    int action = ai.MarkerAction[i];
+                    bool occluded = ai.MarkerOccluded[i];
+                    bool hover = h == ai.Hovered && action == ai.HoveredAction;
+                    bool ready = h.ActionAvailable(action);
+                    float dist = cam != null ? cam.WorldToScreenPoint(h.MarkerPoint).z : 10f;
+                    float size = AIController.MarkerScale(dist) * (hover ? 1.18f : occluded ? 0.85f : 1f);
                     m.root.localScale = Vector3.one * size;
 
-                    // faint at rest, solid when hovered; grey while it can't be hacked
-                    float a = hover ? 0.95f : 0.4f;
-                    Color tint = ready ? UIKit.Accent : new Color(0.6f, 0.62f, 0.68f);
+                    // faint at rest, solid when hovered, very faint behind walls; grey while it can't be hacked
+                    float a = hover ? 0.95f : occluded ? 0.16f : 0.4f;
+                    Color tint = ready && !occluded ? UIKit.Accent : new Color(0.6f, 0.62f, 0.68f);
                     m.ring.color = new Color(tint.r, tint.g, tint.b, a);
-                    m.ring.fillAmount = 1f - h.Cooldown01;
+                    m.ring.fillAmount = 1f - h.ActionCooldown01(action);
                     m.disc.color = new Color(0.06f, 0.07f, 0.12f, a * 0.55f);
-                    m.icon.sprite = h.Icon;
+                    m.icon.sprite = h.ActionIcon(action);
                     m.icon.color = new Color(1f, 1f, 1f, ready ? a : a * 0.6f);
                 }
             }

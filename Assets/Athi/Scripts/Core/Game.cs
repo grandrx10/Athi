@@ -58,9 +58,14 @@ namespace Athi
             Net.On(AIController.Msg, AIController.Receive);
             Net.On(DataTrail.Msg, DataTrail.Receive);
             Net.On(Guard.Msg, Guard.Receive);
+            Net.On(Stone.Msg, Stone.Receive);
+            Net.On(Stone.SeenMsg, Stone.ReceiveSeen);
             Net.On(Tracer.Msg, Tracer.Receive);
             Net.On(ColaCan.Msg, ColaCan.Receive);
             Net.On(VendingMachine.Msg, VendingMachine.Receive);
+            Net.On(Door.Msg, Door.Receive);
+            Net.On(Forklift.Msg, Forklift.Receive);
+            Net.On(BridgePad.Msg, BridgePad.Receive);
             Net.On(Hackable.ActivateMsg, Hackable.ReceiveActivate);
             Net.PeerJoined += OnPeerJoined;
             Net.Ended += OnSessionEnded;
@@ -97,7 +102,6 @@ namespace Athi
             var level = FindAnyObjectByType<AthiLevel>();
             // no level and no spawn point in the scene: build the test playground so Play always works
             if (level == null && FindAnyObjectByType<SpawnPoint>() == null) level = TestLevel.Build().GetComponent<AthiLevel>();
-
             Cam = Camera.main;
             if (Cam == null)
             {
@@ -238,8 +242,9 @@ namespace Athi
             ColaCan.ClearAll();
             Pushable.PrepareAll();
             Hackable.PrepareAll();
-            if (HumanAuthority) GuardNav.Build(); // guards are simulated on the human's machine
+            if (HumanAuthority) GuardNav.Build(); // guards and stones are simulated on the human's machine
             Guard.PrepareAll(HumanAuthority);
+            Stone.PrepareAll(HumanAuthority);
             if (Human != null) Destroy(Human.gameObject);
             var sp = SpawnPoint.Find();
             Human = HumanPlayer.Create(sp.position, sp.eulerAngles.y, solo || LocalRole == Role.Human);
@@ -290,6 +295,7 @@ namespace Athi
             Pushable.PrepareAll();
             Hackable.PrepareAll();
             Guard.PrepareAll(false);
+            Stone.PrepareAll(false);
             Phase = Phase.Menu;
             Paused = false;
             Solo = false;
@@ -305,11 +311,15 @@ namespace Athi
             {
                 if (Inp.DownRaw(Key.Escape)) SetPaused(!Paused);
                 if (Solo && Inp.Down(Key.F)) SwapSoloRole();
+                if (HumanAuthority) GuardNav.Tick(Time.deltaTime); // re-bake around blocks that were moved
+                if (!HumanAuthority && Net.Online) Stone.SendSeen(Time.deltaTime);
                 if (HumanAuthority && Net.Online)
                 {
                     Pushable.SendUpdates(Time.deltaTime);
                     Guard.SendUpdates(Time.deltaTime);
+                    Stone.SendUpdates(Time.deltaTime);
                     ColaCan.SendUpdates(Time.deltaTime);
+                    Forklift.SendUpdates(Time.deltaTime);
                 }
             }
 

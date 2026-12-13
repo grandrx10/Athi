@@ -39,6 +39,8 @@ namespace Athi
         public bool flipPalms;
         [Tooltip("How quickly the gait follows a change of walking direction (higher = snappier).")]
         public float gaitBlend = 7f;
+        [Tooltip("Extra forward lean (degrees) when running.")]
+        public float runLean;
 
         [Header("Crouch")]
         [Tooltip("Crouch-walk stride per m/s of speed (longer, lower steps than walking).")]
@@ -480,7 +482,7 @@ namespace Athi
             // ---- hips & spine ----
             _rigRoot.position += fUp * (bob - drop);
             // crouch-walking leans well forward; kneeling sits up straighter
-            float lean = Mathf.Clamp(_lvS.z * 0.9f, -6f, 10f) * _moveW + _runW * 4f + _airW * 6f + _pushW * 16f + _hangW * 4f
+            float lean = Mathf.Clamp(_lvS.z * 0.9f, -6f, 10f) * _moveW + _runW * (4f + runLean) + _airW * 6f + _pushW * 16f + _hangW * 4f
                          + _crouchW * Mathf.Lerp(18f, 6f, _kneelW);
             _pelvis.rotation = Quaternion.AngleAxis(lean, fRight) * _pelvis.rotation;
             // shoulders counter-rotate against the hips a little while walking

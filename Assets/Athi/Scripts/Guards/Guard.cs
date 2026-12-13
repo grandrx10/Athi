@@ -15,7 +15,9 @@ namespace Athi
     ///                80% hit chance at 5 m or closer falling linearly to 30% at 30 m). When it loses sight it
     ///                walks to where it last saw them, looks around, then gives up and returns to its post.
     ///   Investigate: a noise (vending machine, a landing can) within hearingRange, or one it can see, makes it
-    ///                walk over, look around, and walk back.
+    ///                walk over, look around for lingerTime (10 s), and walk back. A door hacked open draws the nearest
+    ///                guard that hears it through to the other side; one hacked shut draws them up to it.
+    ///   Doors:       guards open doors on their path and they shut behind them; a door locked shut is a wall.
     ///
     /// Guards are simulated on the human's machine (NavMesh built at match start) and streamed to the AI's.
     /// </summary>
@@ -25,7 +27,7 @@ namespace Athi
         public const string Msg = "athi.grd";
         public static readonly List<Guard> All = new();
 
-        public enum State : byte { Idle, Investigate, Alerted, Search, Return }
+        public enum State : byte { Idle, Investigate, Alerted, Search, Return, Dead }
 
         [Header("Look")]
         public Color color = new(0.32f, 0.38f, 0.62f);
@@ -58,8 +60,8 @@ namespace Athi
 
         [Header("Movement")]
         public float walkSpeed = 4.5f;
-        [Tooltip("How long the guard looks around after reaching a noise / where it last saw you.")]
-        public float searchTime = 4f;
+        [Tooltip("How long the guard sticks around looking about after reaching a noise / where it last saw you, before going back to its post.")]
+        public float lingerTime = 10f;
 
         [Header("Gizmos")]
         public bool showSightGizmo = true;
@@ -67,13 +69,22 @@ namespace Athi
 
         public int Id { get; set; }
         public State Current => _state;
+        /// <summary>Killed by a stone: lies where it fell until everything is reset (the human dies, a new match).</summary>
+        public bool Dead => _state == State.Dead;
+        public bool Alive => _built && _state != State.Dead;
+
+        // falling over when killed
+        float _fall;
+        Quaternion _fallFrom;
+        bool _agentWanted;
+        Vector3 _fallFeet;
 
         public const string GuardModelResource = "Models/Model";
 
         /// <summary>
         /// Guard size relative to the old half-scale fellas (1 = 1.95 m): the guard model prefab's root scale / 0.5.
         /// </summary>
-        static float Size
+        public static float Size
         {
             get
             {
@@ -87,7 +98,7 @@ namespace Athi
         }
         static float _size = -1f;
 
-        static float FeetBelowHips => 0.945f * Size;
+        public static float FeetBelowHips => 0.945f * Size;
 
         Vector3 _postPos;
         float _postYaw;
@@ -101,6 +112,8 @@ namespace Athi
         // reaction delay: how long the human has been in sight, and a heard noise waiting to be reacted to
         float _seenFor, _noiseIn = -1f;
         Vector3 _noisePos;
+        Door _noiseDoor;        // the noise was a door being hacked: go to it (and through, if it opened)
+        bool _noiseThrough;
         Vector3 _lastSeen, _goal, _destSet = NoDest;
         static readonly Vector3 NoDest = new(float.MaxValue, 0, 0);
 
@@ -136,44 +149,8 @@ namespace Athi
             _postYaw = transform.eulerAngles.y;
             transform.SetPositionAndRotation(pos, Quaternion.Euler(0, _postYaw, 0));
 
-            // the guard model (Resources/Models/Model.prefab, at its own scale) in the guard's colour;
-            // without it, the plain fellas FBX at the old half scale
-            Transform model = null;
-            GameObject src;
-            var guardModel = Resources.Load<GameObject>(GuardModelResource);
-            if (guardModel != null)
-            {
-                src = new GameObject("GuardRig");
-                model = new GameObject("PlayerModel").transform;
-                model.SetParent(src.transform, false);
-                var inst = Instantiate(guardModel, model);
-                inst.name = guardModel.name;
-                inst.transform.localPosition = Vector3.zero; // hips at the guard's root
-                inst.transform.localRotation = Quaternion.identity;
-            }
-            else
-            {
-                var fellas = Resources.Load<GameObject>("Models/fellas");
-                src = HumanPlayer.BuildRig(fellas != null ? Instantiate(fellas) : null, null);
-                model = src.transform.Find("PlayerModel");
-            }
-            if (model != null)
-            {
-                model.SetParent(transform, false);
-                var mat = Palette.Toon(color);
-                foreach (var r in model.GetComponentsInChildren<Renderer>(true))
-                {
-                    var mats = r.sharedMaterials;
-                    for (int i = 0; i < mats.Length; i++) mats[i] = mat;
-                    r.sharedMaterials = mats;
-                }
-            }
-            DestroyImmediate(src);
-
-            var col = gameObject.AddComponent<CapsuleCollider>();
-            col.height = 1.95f * Size;
-            col.radius = 0.32f * Size;
-            col.center = new Vector3(0, -FeetBelowHips + col.height * 0.5f, 0);
+            var model = BuildModel(transform, color);
+            AddCapsule(gameObject);
 
             // placeholder gun: a dark block (remodel later)
             var gun = GameObject.CreatePrimitive(PrimitiveType.Cube);
@@ -200,14 +177,114 @@ namespace Athi
             Body.SetFirstPerson(false);
         }
 
+        /// <summary>
+        /// The guard model (Resources/Models/Model.prefab, at its own scale) under 'owner' in one colour, hips at the
+        /// owner's root; without it, the plain fellas FBX at the old half scale. Returns the "PlayerModel" to animate.
+        /// </summary>
+        public static Transform BuildModel(Transform owner, Color color)
+        {
+            Transform model;
+            GameObject src;
+            var guardModel = Resources.Load<GameObject>(GuardModelResource);
+            if (guardModel != null)
+            {
+                src = new GameObject("GuardRig");
+                model = new GameObject("PlayerModel").transform;
+                model.SetParent(src.transform, false);
+                var inst = Instantiate(guardModel, model);
+                inst.name = guardModel.name;
+                inst.transform.localPosition = Vector3.zero; // hips at the root
+                inst.transform.localRotation = Quaternion.identity;
+            }
+            else
+            {
+                var fellas = Resources.Load<GameObject>("Models/fellas");
+                src = HumanPlayer.BuildRig(fellas != null ? Instantiate(fellas) : null, null);
+                model = src.transform.Find("PlayerModel");
+            }
+            if (model != null)
+            {
+                model.SetParent(owner, false);
+                var mat = Palette.Toon(color);
+                foreach (var r in model.GetComponentsInChildren<Renderer>(true))
+                {
+                    var mats = r.sharedMaterials;
+                    for (int i = 0; i < mats.Length; i++) mats[i] = mat;
+                    r.sharedMaterials = mats;
+                }
+            }
+            DestroyImmediate(src);
+            return model;
+        }
+
+        /// <summary>A body-sized capsule, feet to head, for a root at the hips.</summary>
+        public static CapsuleCollider AddCapsule(GameObject go)
+        {
+            var col = go.AddComponent<CapsuleCollider>();
+            col.height = 1.95f * Size;
+            col.radius = 0.32f * Size;
+            col.center = new Vector3(0, -FeetBelowHips + col.height * 0.5f, 0);
+            return col;
+        }
+
+        // ------------------------------------------------------------------ death
+
+        /// <summary>Human's machine: a stone touched this guard. It drops where it stands (streamed to the AI's machine).</summary>
+        public void Kill()
+        {
+            if (!Alive) return;
+            if (_agent != null && _agent.enabled)
+            {
+                if (_agent.isOnNavMesh) _agent.ResetPath();
+                _agent.enabled = false; // also stops it counting for doors (PathCrosses)
+            }
+            _state = State.Dead;
+            BeginFall();
+        }
+
+        void BeginFall()
+        {
+            _fall = 0f;
+            _fallFrom = Quaternion.Euler(0, BodyYaw, 0);
+            _fallFeet = Feet;
+            Velocity = Vector3.zero;
+            _seeing = false;
+            _noiseIn = -1f;
+            if (Body != null) Body.enabled = false; // the pose it died in, falling over backwards stiff
+            var col = GetComponent<CapsuleCollider>();
+            if (col != null) col.enabled = false;
+        }
+
+        /// <summary>Topples backwards about the feet, onto its back on the floor.</summary>
+        void UpdateFall(float dt)
+        {
+            if (_fall >= 1f) return;
+            _fall = Mathf.Min(1f, _fall + dt / 0.55f);
+            float t = _fall * _fall; // speeds up as it goes, like falling
+            Vector3 right = _fallFrom * Vector3.right;
+            Quaternion rot = Quaternion.AngleAxis(-88f * t, right) * _fallFrom;
+            transform.SetPositionAndRotation(_fallFeet + rot * Vector3.up * FeetBelowHips + Vector3.up * (0.14f * Size * t), rot);
+        }
+
+        void Revive()
+        {
+            if (Body != null) Body.enabled = true;
+            var col = GetComponent<CapsuleCollider>();
+            if (col != null) col.enabled = true;
+            if (_agent != null && _agentWanted) _agent.enabled = true;
+            transform.rotation = Quaternion.Euler(0, _postYaw, 0);
+        }
+
         /// <summary>Back to the post, calm. Called at match start, on death, and when the match ends.</summary>
         public void ResetGuard()
         {
             Build();
+            if (_state == State.Dead) Revive();
             _state = State.Idle;
             _spot = _aim = _fireCd = _stateTime = _seenFor = 0f;
             _noiseIn = -1f;
             _seeing = false;
+            _noiseDoor = null;
             if (_agent != null && _agent.enabled)
             {
                 if (_agent.isOnNavMesh) _agent.ResetPath();
@@ -240,6 +317,7 @@ namespace Athi
                 _agent.obstacleAvoidanceType = ObstacleAvoidanceType.LowQualityObstacleAvoidance;
             }
             if (_agent == null) return;
+            _agentWanted = on;
             _agent.speed = walkSpeed;
             _agent.enabled = on;
             if (on) _agent.Warp(_postPos);
@@ -248,6 +326,24 @@ namespace Athi
         public static void ResetAll()
         {
             foreach (var g in All) g.ResetGuard();
+        }
+
+        /// <summary>The NavMesh changed (something was moved): plan the way again.</summary>
+        public static void RepathAll()
+        {
+            foreach (var g in All)
+            {
+                g._destSet = NoDest;
+                g.Unstick();
+            }
+        }
+
+        /// <summary>Something was moved onto where the guard stood: step onto the nearest walkable spot.</summary>
+        void Unstick()
+        {
+            if (_agent == null || !_agent.enabled || _agent.isOnNavMesh) return;
+            if (NavMesh.SamplePosition(transform.position + Vector3.down * FeetBelowHips, out var hit, 3f, NavMesh.AllAreas))
+                _agent.Warp(hit.position);
         }
 
         /// <summary>Numbers guards identically on both machines and sends them back to their posts.</summary>
@@ -272,8 +368,10 @@ namespace Athi
             var g = Game.I;
             bool playing = g != null && g.Phase == Phase.Playing;
             if (!playing) { Velocity = Vector3.zero; return; }
+            if (Dead) { Velocity = Vector3.zero; UpdateFall(dt); return; }
             if (!Authority) { UpdateRemote(dt); return; }
             if (g.Paused && g.Solo) { if (_agent != null && _agent.isOnNavMesh) _agent.isStopped = true; return; }
+            if (_agent != null && _agent.enabled && !_agent.isOnNavMesh) Unstick();
             Think(dt, g.Human);
         }
 
@@ -293,6 +391,7 @@ namespace Athi
                 if (_noiseIn < 0f) ReactToNoise(_noisePos);
             }
             if (_seeing) _lastSeen = human.transform.position + Vector3.down * 0.9f; // at their feet, on the floor
+            Stone stone = _seeing ? null : VisibleStone();
 
             float lookYaw = BodyYaw, lookPitch = 0f;
             bool move = false;
@@ -362,7 +461,7 @@ namespace Athi
                 case State.Search:
                     if (_seeing) break;
                     lookYaw = _searchBaseYaw + Mathf.Sin(_stateTime * 1.6f) * 75f;
-                    if (_stateTime >= searchTime) Enter(State.Return);
+                    if (_stateTime >= lingerTime) Enter(State.Return);
                     break;
 
                 case State.Return:
@@ -376,6 +475,8 @@ namespace Athi
 
             // a sighting interrupts walking anywhere
             if (_seeing) move = false;
+            // a stone in sight: eyes (and gun) stay locked on it; it doesn't stop them walking where they were going
+            if (stone != null) LookAt(stone.ChestPoint, out lookYaw, out lookPitch);
 
             if (AgentReady)
             {
@@ -439,27 +540,39 @@ namespace Athi
         /// hearingRange or seen within viewRange.</param>
         public void Hear(Vector3 pos, float radius = -1f)
         {
-            if (!_built || !Authority) return;
+            if (!Alive || !Authority) return;
             if (_state == State.Alerted && _seeing) return; // busy shooting
-            float d = Vector3.Distance(EyePosition, pos);
-            bool heard, seen;
             if (radius >= 0f)
             {
-                // the human's own sounds: heard within their radius (seeing them is CanSee's job)
-                heard = Vector3.Distance(transform.position, pos) <= radius;
-                seen = false;
+                // the human's own sounds: heard within their radius (seeing them is CanSee's job), not through walls / objects
+                if (Vector3.Distance(transform.position, pos) > radius || !Audible(pos)) return;
             }
-            else
-            {
-                heard = d <= hearingRange;
-                seen = !heard && d <= viewRange && InCone(pos) && !Physics.Linecast(EyePosition, pos + Vector3.up * 0.2f, Layers.World, QueryTriggerInteraction.Ignore);
-            }
-            // the human's sounds don't go through walls / objects (device noises do)
-            if (heard && radius >= 0f && !Audible(pos)) heard = false;
-            if (!heard && !seen) return;
+            else if (!NoticesDevice(pos)) return;
 
             // react after reactionTime (a newer noise moves the spot but doesn't restart the delay)
             _noisePos = pos;
+            _noiseDoor = null;
+            if (_noiseIn < 0f) _noiseIn = reactionTime;
+        }
+
+        /// <summary>A device noise here would reach this guard: within hearingRange (through walls), or in plain sight.</summary>
+        bool NoticesDevice(Vector3 pos)
+        {
+            float d = Vector3.Distance(EyePosition, pos);
+            if (d <= hearingRange) return true;
+            return d <= viewRange && InCone(pos) && !Physics.Linecast(EyePosition, pos + Vector3.up * 0.2f, Layers.World, QueryTriggerInteraction.Ignore);
+        }
+
+        /// <summary>Would come to look at a device noise here (hears it and isn't busy shooting).</summary>
+        public bool CanAnswer(Vector3 pos) => Alive && Authority && !(_state == State.Alerted && _seeing) && NoticesDevice(pos);
+
+        /// <summary>A door was hacked: walk to it, and through to the other side if it opened.</summary>
+        public void HearDoor(Door door, bool through)
+        {
+            if (!CanAnswer(door.NoisePoint)) return;
+            _noisePos = door.NoisePoint;
+            _noiseDoor = door;
+            _noiseThrough = through;
             if (_noiseIn < 0f) _noiseIn = reactionTime;
         }
 
@@ -476,12 +589,56 @@ namespace Athi
         void ReactToNoise(Vector3 pos)
         {
             if (_state == State.Alerted && _seeing) return;
-            // the closest walkable spot next to the noise
+            // the closest walkable spot next to the noise (a hacked door: this side of it, or the far side if it opened)
+            if (_noiseDoor != null) pos = _noiseDoor.SideSpot(transform.position, _noiseThrough);
+            _noiseDoor = null;
             Vector3 goal = pos;
             if (NavMesh.SamplePosition(pos, out var hit, 3f, NavMesh.AllAreas)) goal = hit.position;
             _goal = goal;
             if (_state == State.Alerted) _lastSeen = goal;
             else Enter(State.Investigate);
+        }
+
+        // ------------------------------------------------------------------ doors
+
+        readonly Vector3[] _corners = new Vector3[32];
+        int _cornerCount, _cornerFrame = -1;
+
+        /// <summary>Where the guard's feet are.</summary>
+        public Vector3 Feet => transform.position + Vector3.down * FeetBelowHips;
+
+        /// <summary>
+        /// The guard is walking and its path goes through the plane at 'center' (normal 'n', horizontal) within
+        /// 'halfWidth' of the centre along 'right', in the next 'within' metres. Doors use it to open for guards.
+        /// </summary>
+        public bool PathCrosses(Vector3 center, Vector3 n, Vector3 right, float halfWidth, float within)
+        {
+            if (!AgentReady || _agent.isStopped || !_agent.hasPath || _agent.pathPending) return false;
+            if (_cornerFrame != Time.frameCount)
+            {
+                _cornerFrame = Time.frameCount;
+                _cornerCount = _agent.path.GetCornersNonAlloc(_corners);
+            }
+            Vector3 a = transform.position;
+            float travelled = 0f;
+            for (int i = 0; i < _cornerCount; i++)
+            {
+                Vector3 b = _corners[i];
+                float da = Vector3.Dot(a - center, n), db = Vector3.Dot(b - center, n);
+                if ((da > 0f) != (db > 0f))
+                {
+                    Vector3 p = Vector3.Lerp(a, b, da / (da - db));
+                    Vector3 fa = a, fp = p;
+                    fa.y = fp.y = 0f;
+                    if (Mathf.Abs(Vector3.Dot(p - center, right)) <= halfWidth && travelled + Vector3.Distance(fa, fp) <= within) return true;
+                }
+                Vector3 fb = b, fa2 = a;
+                fb.y = fa2.y = 0f;
+                travelled += Vector3.Distance(fa2, fb);
+                if (travelled > within) break;
+                a = b;
+            }
+            return false;
         }
 
         // ------------------------------------------------------------------ sight & shooting
@@ -510,6 +667,31 @@ namespace Athi
                 return true;
             }
             return false;
+        }
+
+        /// <summary>The closest stone in the guard's view cone and line of sight.</summary>
+        public Stone VisibleStone()
+        {
+            Stone best = null;
+            float bestD = float.MaxValue;
+            if (!Alive) return null;
+            foreach (var s in Stone.All)
+            {
+                float d = (s.transform.position - transform.position).sqrMagnitude;
+                if (d >= bestD || !s.SeenByGuard(this)) continue; // the same test that holds the stone still
+                best = s;
+                bestD = d;
+            }
+            return best;
+        }
+
+        /// <summary>A living guard sees this point (in its view cone and range, nothing in the way).</summary>
+        public bool Sees(Vector3 p)
+        {
+            if (!Alive) return false;
+            Vector3 eye = EyePosition;
+            return (p - eye).sqrMagnitude <= viewRange * viewRange && InCone(p) &&
+                   !Physics.Linecast(eye, p, Layers.World, QueryTriggerInteraction.Ignore);
         }
 
         Vector3 Muzzle => _gun != null ? _gun.position + _gun.forward * (_gun.localScale.z * 0.5f + 0.02f) : EyePosition;
@@ -543,7 +725,7 @@ namespace Athi
 
         void LateUpdate()
         {
-            if (_gun == null || Body == null) return;
+            if (_gun == null || Body == null || Dead) return;
             Vector3 aim = ViewRotation * Vector3.forward;
             if (ViewPitch > 70f || ViewPitch < -70f) aim = Quaternion.Euler(Mathf.Clamp(ViewPitch, -70f, 70f), ViewYaw, 0) * Vector3.forward;
             _gun.rotation = Quaternion.LookRotation(aim, Vector3.up);
@@ -610,7 +792,10 @@ namespace Athi
                 g._netBodyYaw = bodyYaw;
                 g._netViewYaw = viewYaw;
                 g._netPitch = pitch;
-                g._state = (State)state;
+                var st = (State)state;
+                if (st == State.Dead && !g.Dead) { g._state = st; g.BeginFall(); }
+                else if (st != State.Dead && g.Dead) { g.Revive(); g._hasNet = false; }
+                g._state = st;
                 if (!g._hasNet)
                 {
                     g._hasNet = true;

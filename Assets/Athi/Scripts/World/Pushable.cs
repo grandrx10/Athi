@@ -27,6 +27,7 @@ namespace Athi
         float _fallSpeed;
         float _dirty;          // seconds left to keep streaming this block's position
         Vector3 _netPos;
+        Quaternion _netRot = Quaternion.identity;
         bool _hasNet;
 
         void Awake()
@@ -36,6 +37,8 @@ namespace Athi
             if (rb == null) rb = gameObject.AddComponent<Rigidbody>();
             rb.isKinematic = true;
             rb.interpolation = RigidbodyInterpolation.None;
+            // the human standing on it goes along when it moves (carried on a forklift, shoved, falling)
+            if (GetComponent<Rideable>() == null) gameObject.AddComponent<Rideable>();
             _startPos = transform.position;
             _startRot = transform.rotation;
         }
@@ -60,8 +63,8 @@ namespace Athi
 
         // ------------------------------------------------------------------ geometry
 
-        Vector3 Center => transform.TransformPoint(_box.center);
-        Vector3 HalfExtents => Vector3.Scale(_box.size, transform.lossyScale) * 0.5f;
+        public Vector3 Center => transform.TransformPoint(_box.center);
+        public Vector3 HalfExtents => Vector3.Scale(_box.size, transform.lossyScale) * 0.5f;
 
         /// <summary>
         /// The vertical face closest to 'normal': outward normal, centre, half width along the face, and bottom/top heights.
@@ -94,7 +97,7 @@ namespace Athi
         static Vector3 FlatN(Vector3 v) { v.y = 0; return v.normalized; }
 
         /// <summary>Slides the block by delta unless something is in the way. Returns whether it moved.</summary>
-        public bool TryMove(Vector3 delta)
+        public bool TryMove(Vector3 delta, Transform ignore = null)
         {
             if (Falling) return false;
             float dist = delta.magnitude;
@@ -107,6 +110,7 @@ namespace Athi
             foreach (var h in hits)
             {
                 if (h.collider.transform.IsChildOf(transform)) continue;
+                if (ignore != null && h.collider.transform.IsChildOf(ignore)) continue;
                 return false;
             }
             transform.position += delta;
@@ -114,6 +118,36 @@ namespace Athi
             _dirty = 1f;
             if (!Supported()) StartFalling();
             return true;
+        }
+
+        /// <summary>Carried by something (a forklift): put it here. No collision checks: the carrier does those.</summary>
+        public void SetCarriedPose(Vector3 pos, Quaternion rot)
+        {
+            transform.SetPositionAndRotation(pos, rot);
+            Falling = false;
+            _fallSpeed = 0f;
+            _dirty = 1f;
+        }
+
+        /// <summary>Let go by a carrier: falls if nothing (but 'ignore') holds it up.</summary>
+        public void Release()
+        {
+            Physics.SyncTransforms();
+            if (!Supported()) StartFalling();
+        }
+
+        /// <summary>Something other than 'ignore' (and the block itself) is right under the middle of the block.</summary>
+        public bool SupportedIgnoring(Transform ignore)
+        {
+            Vector3 he = HalfExtents;
+            Vector3 small = new(he.x * 0.25f, 0.02f, he.z * 0.25f);
+            foreach (var h in Physics.BoxCastAll(Center, small, Vector3.down, transform.rotation, he.y + 0.06f, Layers.World, QueryTriggerInteraction.Ignore))
+            {
+                var t = h.collider.transform;
+                if (t.IsChildOf(transform) || (ignore != null && t.IsChildOf(ignore))) continue;
+                return true;
+            }
+            return false;
         }
 
         /// <summary>Something under the middle of the block holds it up.</summary>
@@ -140,7 +174,11 @@ namespace Athi
             float dt = Time.deltaTime;
             if (!Authority)
             {
-                if (_hasNet) transform.position = Vector3.Lerp(transform.position, _netPos, 1f - Mathf.Exp(-18f * dt));
+                if (_hasNet)
+                {
+                    float k = 1f - Mathf.Exp(-18f * dt);
+                    transform.SetPositionAndRotation(Vector3.Lerp(transform.position, _netPos, k), Quaternion.Slerp(transform.rotation, _netRot, k));
+                }
                 return;
             }
 
@@ -180,7 +218,7 @@ namespace Athi
             int count = 0;
             foreach (var p in All) if (p._dirty > 0f) count++;
             if (count == 0) return;
-            using var w = Net.Writer(8 + count * 20);
+            using var w = Net.Writer(8 + count * 36);
             w.WriteValueSafe((ushort)count);
             foreach (var p in All)
             {
@@ -188,6 +226,7 @@ namespace Athi
                 p._dirty -= 1f / 20f;
                 w.WriteValueSafe(p.Id);
                 w.WriteValueSafe(p.transform.position);
+                w.WriteValueSafe(p.transform.rotation);
             }
             Net.Send(Msg, w, reliable: false);
         }
@@ -199,10 +238,12 @@ namespace Athi
             {
                 r.ReadValueSafe(out int id);
                 r.ReadValueSafe(out Vector3 pos);
+                r.ReadValueSafe(out Quaternion rot);
                 var p = Find(id);
                 if (p == null) continue;
                 p._netPos = pos;
-                if (!p._hasNet) { p._hasNet = true; }
+                p._netRot = rot;
+                p._hasNet = true;
             }
         }
 
